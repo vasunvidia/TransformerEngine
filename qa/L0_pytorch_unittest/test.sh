@@ -102,6 +102,7 @@ NVTE_GDP_TEST_REQUIRED=1 python3 -m pytest $SPLIT_ACROSS_GPUS --tb=auto --junitx
 NVTE_KDA_TEST_REQUIRED=1 python3 -m pytest $SPLIT_ACROSS_GPUS --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_kda_attention.xml $TE_PATH/tests/pytorch/attention/test_kda_attention.py || test_fail "test_kda_attention.py"
 NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE=1 NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_attention_deterministic.xml $TE_PATH/tests/pytorch/attention/test_attention.py || test_fail "NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 test_attention.py"
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_linear_mxfp8_attention.xml $TE_PATH/tests/pytorch/attention/test_linear_mxfp8_attention.py || test_fail "test_linear_mxfp8_attention.py"
+python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_fp8_qkv_amax.xml $TE_PATH/tests/pytorch/attention/test_fp8_qkv_amax.py || test_fail "test_fp8_qkv_amax.py"
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_fused_mla.xml $TE_PATH/tests/pytorch/attention/test_fused_mla.py || test_fail "test_fused_mla.py"
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_mxfp8_bhsd_swizzle.xml $TE_PATH/tests/pytorch/attention/test_mxfp8_bhsd_swizzle.py || test_fail "test_mxfp8_bhsd_swizzle.py"
 NVTE_TORCH_COMPILE=0 python3 -m pytest $SPLIT_ACROSS_GPUS --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_kv_cache.xml $TE_PATH/tests/pytorch/attention/test_kv_cache.py || test_fail "test_kv_cache.py"
