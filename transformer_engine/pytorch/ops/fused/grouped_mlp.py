@@ -135,6 +135,12 @@ _DETERMINISM_REQUESTED = (
 )
 
 
+def _dglu_fast_quant_epilogue_requested() -> bool:
+    """``NVTE_GROUPED_MLP_FAST_QUANT_EPILOGUE=1``: ask the cuDNN dGLU kernel for its cheaper
+    MXFP8 quantization epilogue (bitwise equal outputs). Default off. Uncached."""
+    return bool(int(os.getenv("NVTE_GROUPED_MLP_FAST_QUANT_EPILOGUE", "0")))
+
+
 def _wrap_single_quantized_as_grouped(
     tensor: torch.Tensor,
     quantized: MXFP8Tensor | NVFP4Tensor | NVFP4TensorStorage,
@@ -1298,6 +1304,19 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
     def grouped_gemm_dactivation_is_deterministic(cls) -> bool:
         """Whether this op's dactivation kernel supports deterministic dprob on this device."""
         return get_device_compute_capability() in ((10, 0), (10, 3))
+
+    @classmethod
+    @functools.lru_cache(maxsize=None)
+    def grouped_gemm_dactivation_has_fast_quant_epilogue(cls) -> bool:
+        """Whether the dactivation wrapper accepts ``fast_quant_epilogue`` (feature-detected)."""
+        try:
+            kernel = cls.grouped_gemm_dactivation_kernel()
+        except (ImportError, NotImplementedError):
+            return False
+        try:
+            return "fast_quant_epilogue" in inspect.signature(kernel).parameters
+        except (TypeError, ValueError):
+            return False
 
     @classmethod
     @functools.lru_cache(maxsize=None)
@@ -2761,6 +2780,13 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             fc2_dactivation_kwargs["act_func"] = self._cudnn_dact_func
             if self._gate_then_up:
                 fc2_dactivation_kwargs["glu_layout"] = "gate_then_up"
+            if not use_nvfp4 and _dglu_fast_quant_epilogue_requested():
+                if not self.grouped_gemm_dactivation_has_fast_quant_epilogue():
+                    raise RuntimeError(
+                        "NVTE_GROUPED_MLP_FAST_QUANT_EPILOGUE=1 requires a cuDNN front-end whose"
+                        " dGLU wrapper accepts `fast_quant_epilogue`."
+                    )
+                fc2_dactivation_kwargs["fast_quant_epilogue"] = True
         else:
             fc2_dactivation_kwargs["use_dsrelu_reuse"] = recompute_fc2_x_from_dsrelu
         if self._pass_geglu_runtime_params:
