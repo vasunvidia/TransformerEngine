@@ -990,7 +990,9 @@ def _compute_grad_params(
 
     if ctx.weight_requires_grad:
         # Launch or defer the GEMM
-        delay_wgrad = fc_op.need_backward_dw()
+        # Stream mode (WeightGradStream) also defers the GEMM to the store's put(), which issues it
+        # on the side stream; need_backward_dw() is False then (nothing for backward_dw() to run).
+        delay_wgrad = fc_op.wgrad_store is not None and fc_op.wgrad_store.delay_wgrad_compute()
         if delay_wgrad and fc_op._is_distributed_weight():
             raise RuntimeError(
                 "distributed-weight fused grouped-MLP requires delay_wgrad_compute=False."
