@@ -453,6 +453,18 @@ Kernel Configuration
    :Default: ``0``
    :Description: **Experimental** and subject to change without notice. In the fused grouped MLP backward with NVFP4 and a GLU activation, derive the per-expert amaxes for quantizing the FC1 grad output from the amax that the FC2 dGLU epilogue already computes, instead of a separate amax pass over the FC1 grad output. The rowwise amax is exact. With RHT, the columnwise (wgrad) amax is replaced by the upper bound ``4 * rowwise amax`` on the post-RHT amax (the 16-point RHT is normalized by 1/4), which is looser than the exact post-RHT amax (8-13x on DeepSeek-V3 gradients, i.e. up to about 3.7 binades of FP8 scale range left unused in the wgrad operand). The bound can never overflow; it only reduces the precision headroom of the columnwise quantization.
 
+.. envvar:: NVTE_NVFP4_GROUP_CAST_SELF_RESET
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Grouped NVFP4 quantization with random Hadamard transform (PyTorch ``group_quantize`` / ``split_quantize``, SM100 family): the fused grouped RHT cast kernel resets its tile-scheduler counter itself when its last CTA finishes, and a persistent, once-zeroed workspace per (device, stream) is used, so no ``cudaMemsetAsync`` precedes each launch (no memset node per launch inside a CUDA graph). Outputs are bitwise unchanged. Launches on one stream share the workspace, so two CUDA graphs captured on the same stream must not be replayed concurrently. Takes precedence over :envvar:`NVTE_NVFP4_GROUP_CAST_ZERO_KERNEL`. ``NVTE_NVFP4_GROUP_CAST_SELF_RESET_CHECK=1`` (debug) synchronizes after every eager launch and checks that the workspace was reset.
+
+.. envvar:: NVTE_NVFP4_GROUP_CAST_ZERO_KERNEL
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Grouped NVFP4 RHT cast: zero the per-call tile-scheduler counter with a one-block kernel instead of ``cudaMemsetAsync`` (a kernel node instead of a memset node inside a CUDA graph). Outputs are bitwise unchanged.
+
 .. envvar:: NVTE_NVFP4_4OVER6
 
    :Type: ``str`` (``none``, ``weights``, ``activations``, or ``all``)
