@@ -500,6 +500,11 @@ Kernel Configuration
    :Type: ``int`` (0 or 1)
    :Default: ``0``
    :Description: Kernel of the backward pass of ``parallel_cross_entropy`` (PyTorch). ``0`` (default, also when unset) runs one Triton program per row of the logits. ``1`` runs one program per chunk of a row, which keeps more memory accesses in flight and skips the target-column test outside the chunk that holds the target. The input gradient is bitwise identical in both modes.
+.. envvar:: NVTE_NVFP4_FUSE_DSWIGLU_RHT_AMAX
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: When the SwiGLU backward quantizes its output to NVFP4 with random Hadamard transform and post-RHT amax, compute the SwiGLU backward and both amaxes of that quantization in one kernel, then cast with these amaxes. Results are bitwise identical to the unfused path. The fused kernel is compiled only when Transformer Engine is built with ``NVTE_BUILD_ACTIVATION_WITH_FAST_MATH=1`` (a build option that is off by default), and runs only on compute capability 10.0 or newer for BF16 tensors whose dimensions are multiples of 64. Otherwise the unfused path runs, with the same results and no speedup.
 
 Torch Compilation and Fusion
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
