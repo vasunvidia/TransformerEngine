@@ -10,10 +10,11 @@ import warnings
 import torch
 
 import transformer_engine.pytorch.triton.cross_entropy as triton_cross_entropy
+import transformer_engine.pytorch.triton.lm_head_cross_entropy as triton_lm_head_ce
 from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.pytorch.jit import no_torch_dynamo
 
-__all__ = ["parallel_cross_entropy"]
+__all__ = ["parallel_cross_entropy", "lm_head_cross_entropy"]
 
 
 class CrossEntropyFunction(torch.autograd.Function):
@@ -254,4 +255,190 @@ def parallel_cross_entropy(
         ignore_idx,
         overwrite_input,
         return_argmax,
+    )
+
+
+class LMHeadCrossEntropyFunction(torch.autograd.Function):
+    """Language-model head GEMM and cross-entropy, with the logits gradient written in forward.
+
+    The forward pass overwrites the logits with the gradient of the mean loss, so no logits
+    copy is kept and the backward pass runs only the dgrad and wgrad GEMMs. The scalar
+    gradient of the loss is applied to the GEMM outputs and inputs of the backward pass.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        inp: torch.Tensor,
+        weight: torch.Tensor,
+        target: torch.Tensor,
+        batch_size: int,
+        ignore_idx: int,
+        fuse_wgrad_accumulation: bool,
+        fp8_backward: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        n_rows = inp.shape[0]
+        logits = torch.matmul(inp, weight.t())
+        counts = triton_lm_head_ce.count_targets(target, batch_size, ignore_idx)
+        loss_per_token = torch.empty(
+            target.shape if target.dim() == 2 else (n_rows,),
+            dtype=torch.float32,
+            device=logits.device,
+        )
+        # Grad mode is off inside forward; needs_input_grad says whether backward will run
+        write_grad = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
+        grad_scale = counts[2:3]
+        if write_grad and fp8_backward:
+            # pylint: disable=import-outside-toplevel
+            from transformer_engine.pytorch.triton.lm_head_fp8_backward import (
+                cross_entropy_fp8_grad,
+            )
+
+            dlogits, row_scale = cross_entropy_fp8_grad(
+                logits, target, loss_per_token, grad_scale, batch_size, ignore_idx
+            )
+            del logits
+            ctx.save_for_backward(inp, weight, dlogits, row_scale)
+        else:
+            triton_lm_head_ce.cross_entropy_grad_inplace(
+                logits, target, loss_per_token, grad_scale, batch_size, ignore_idx, write_grad
+            )
+            ctx.save_for_backward(inp, weight, logits if write_grad else None)
+        loss_sum = loss_per_token.sum()
+        loss = loss_sum / counts[1]
+        num_tokens = counts[0]
+
+        ctx.fp8_backward = write_grad and fp8_backward
+        ctx.fuse_wgrad_accumulation = fuse_wgrad_accumulation
+        ctx.set_materialize_grads(False)
+        ctx.mark_non_differentiable(loss_sum, num_tokens)
+        return loss, loss_sum, num_tokens
+
+    @staticmethod
+    def backward(ctx, grad_loss, *_):
+        # pylint: disable=import-outside-toplevel
+        from transformer_engine.pytorch.cpp_extensions import general_gemm
+        from transformer_engine.pytorch.ops._common import (
+            get_accumulate_flag_in_param,
+            get_dummy_wgrads_for_params,
+            get_main_grad_from_param,
+        )
+        from transformer_engine.pytorch.utils import get_main_grad_scale, mark_main_grad_scaled
+
+        if ctx.fp8_backward:
+            inp, weight, dlogits, row_scale = ctx.saved_tensors
+        else:
+            inp, weight, dlogits = ctx.saved_tensors
+            if dlogits is None:
+                raise RuntimeError("lm_head_cross_entropy forward ran without gradient")
+        if grad_loss is None:
+            grad_loss = torch.ones(1, dtype=torch.float32, device=inp.device)
+        grad_loss = grad_loss.reshape(-1)[:1].to(torch.float32)
+
+        main_grad, accumulate, wgrad_alpha = None, True, 1.0
+        if ctx.fuse_wgrad_accumulation:
+            main_grad = get_main_grad_from_param(weight, op_label="lm_head_cross_entropy")
+            accumulate = get_accumulate_flag_in_param(weight)
+            wgrad_alpha = get_main_grad_scale(weight)
+
+        # The weight gradient takes the loss gradient through its input, scaled in place
+        triton_lm_head_ce.scale_inplace(inp, grad_loss)
+        if ctx.fp8_backward:
+            # pylint: disable=import-outside-toplevel
+            from transformer_engine.pytorch.triton.lm_head_fp8_backward import (
+                lm_head_fp8_backward,
+            )
+
+            grad_input, grad_weight = lm_head_fp8_backward(
+                inp,
+                weight,
+                dlogits,
+                row_scale,
+                grad_loss,
+                main_grad=main_grad,
+                accumulate=accumulate,
+                wgrad_alpha=wgrad_alpha,
+            )
+        else:
+            grad_input = torch.matmul(dlogits, weight)
+            triton_lm_head_ce.scale_inplace(grad_input, grad_loss)
+            if main_grad is not None:
+                general_gemm(
+                    inp,
+                    dlogits,
+                    out_dtype=main_grad.dtype,
+                    layout="NT",
+                    alpha=wgrad_alpha,
+                    out=main_grad,
+                    accumulate=accumulate,
+                )
+                grad_weight = None
+            else:
+                grad_weight = general_gemm(inp, dlogits, out_dtype=weight.dtype, layout="NT")[0]
+
+        if main_grad is not None:
+            mark_main_grad_scaled(weight)
+            grad_weight = get_dummy_wgrads_for_params([weight])[0]
+        return grad_input, grad_weight, None, None, None, None, None
+
+
+def lm_head_cross_entropy(
+    inp: torch.Tensor,
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    batch_size: int = 1,
+    ignore_idx: int = -100,
+    fuse_wgrad_accumulation: bool = False,
+    fp8_backward: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Mean cross-entropy loss of the logits ``inp @ weight^T`` of a language-model head.
+
+    The forward pass writes the logits gradient over the logits, in the pass that computes
+    the loss, so the logits are neither copied nor read again in a separate backward kernel.
+    The gradient equals, bitwise, the one :func:`parallel_cross_entropy` computes for the
+    mean loss of the same logits.
+
+    The storage of ``inp`` is overwritten during backward (the loss gradient is folded into
+    it ahead of the weight-gradient GEMM): callers must not read it after starting backward.
+    Only one backward pass is supported for each loss result. Tensor parallelism is not
+    supported.
+
+    Parameters
+    ----------
+    inp : torch.Tensor
+        [T, H] contiguous input of the head. Row ``r`` is token
+        ``(r // batch_size, r % batch_size)`` of a sequence-first [s, b] layout.
+    weight : torch.Tensor
+        [V, H] contiguous weight of the head.
+    target : torch.Tensor
+        int64 target token IDs, [batch_size, T // batch_size] (any strides) or [T] when
+        ``batch_size`` is 1. Tokens without loss carry ``ignore_idx``.
+    batch_size : int, default = 1
+        Number of sequences ``b``.
+    ignore_idx : int, default = -100
+        Target value of tokens without loss and gradient.
+    fuse_wgrad_accumulation : bool, default = False
+        Write the weight gradient into ``weight.main_grad`` (Megatron-LM's gradient
+        accumulation fusion), accumulating unless ``weight.overwrite_main_grad`` is set and
+        scaling it by ``weight.main_grad_scale`` when that is set.
+    fp8_backward : bool, default = False
+        Run the backward GEMMs in FP8 E4M3 with per-token gradient scales and stochastic
+        rounding (see :mod:`transformer_engine.pytorch.triton.lm_head_fp8_backward`). The
+        forward GEMM stays in the input precision.
+
+    Returns
+    -------
+    (loss, loss_sum, num_tokens): fp32 scalars. ``loss = loss_sum / max(num_tokens, 1)`` is
+    the differentiable mean loss; ``loss_sum`` (the summed per-token loss) and
+    ``num_tokens`` (the number of targets not ignored) are not differentiable.
+    """
+    if inp.dim() != 2 or weight.dim() != 2 or inp.shape[1] != weight.shape[1]:
+        raise ValueError(
+            f"inp {tuple(inp.shape)} and weight {tuple(weight.shape)} must be [T, H] and [V, H]"
+        )
+    if not (inp.is_contiguous() and weight.is_contiguous()):
+        raise ValueError("inp and weight must be contiguous")
+    return LMHeadCrossEntropyFunction.apply(
+        inp, weight, target, batch_size, ignore_idx, fuse_wgrad_accumulation, fp8_backward
     )

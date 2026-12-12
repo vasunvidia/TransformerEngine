@@ -5,7 +5,7 @@
 import random
 import pytest
 import torch
-from transformer_engine.pytorch import parallel_cross_entropy
+from transformer_engine.pytorch import lm_head_cross_entropy, parallel_cross_entropy
 from transformer_engine.pytorch.triton.lm_head_fp8_backward import (
     cross_entropy_fp8_grad,
     lm_head_fp8_backward,
@@ -716,3 +716,100 @@ def test_lm_head_fp8_backward_cuda_graph():
     eager = step()
     for a, b in zip(first, eager):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+def _lm_head_reference(inp, weight, target, batch):
+    """Logits gradient of the mean loss from parallel_cross_entropy, and the GEMMs around it."""
+    seq = target.shape[1]
+    tgt = target.t().reshape(seq, batch)
+    logits = torch.matmul(inp, weight.t()).view(seq, batch, -1).requires_grad_()
+    loss = parallel_cross_entropy(logits, tgt)
+    n_tokens = (tgt != -100).sum()
+    inv = torch.ones((), device="cuda") / torch.clamp(n_tokens.float(), min=1.0)
+    loss.backward(torch.where(tgt != -100, inv, torch.zeros((), device="cuda")))
+    dlogits = logits.grad.view(seq * batch, -1)
+    dgrad = torch.matmul(dlogits, weight)
+    wgrad = (dlogits.float().t() @ inp.float()).to(weight.dtype)
+    return loss.detach().t(), n_tokens, dgrad, wgrad
+
+
+@pytest.mark.parametrize("batch,vocab", [(1, 4000), (2, 4000), (2, 128256)])
+def test_lm_head_cross_entropy(batch, vocab):
+    """Mean loss as parallel_cross_entropy computes it; input gradient bitwise equal."""
+    seq, hidden = 64, 256
+    inp, weight, target = _lm_head_fp8_inputs(batch, seq, hidden, vocab)
+    ref_loss, ref_n, ref_dgrad, ref_wgrad = _lm_head_reference(inp, weight, target, batch)
+
+    x = inp.clone().requires_grad_()
+    w = weight.clone().requires_grad_()
+    loss, loss_sum, n_tokens = lm_head_cross_entropy(x, w, target, batch_size=batch)
+    loss.backward()
+
+    assert n_tokens.item() == ref_n.item()
+    torch.testing.assert_close(loss_sum, ref_loss.sum(), rtol=1e-6, atol=0)
+    torch.testing.assert_close(loss, ref_loss.sum() / ref_n, rtol=1e-6, atol=0)
+    torch.testing.assert_close(x.grad, ref_dgrad, rtol=0, atol=0)
+    torch.testing.assert_close(w.grad, ref_wgrad, **dtype_tols(torch.bfloat16))
+
+
+def test_lm_head_cross_entropy_loss_grad_scale():
+    """A power-of-two loss gradient scales the input gradient exactly."""
+    batch, seq, hidden, vocab = 2, 64, 256, 4000
+    inp, weight, target = _lm_head_fp8_inputs(batch, seq, hidden, vocab)
+    grads = []
+    for factor in (1.0, 4.0):
+        x = inp.clone().requires_grad_()
+        loss, _, _ = lm_head_cross_entropy(x, weight, target, batch_size=batch)
+        (loss * factor).backward()
+        grads.append(x.grad)
+    torch.testing.assert_close(grads[1], grads[0] * 4, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("overwrite", [False, True], ids=["accumulate", "overwrite"])
+@pytest.mark.parametrize("main_grad_scale", [None, 0.5])
+def test_lm_head_cross_entropy_main_grad(overwrite, main_grad_scale):
+    """Weight gradient written into main_grad (Megatron-LM gradient accumulation fusion)."""
+    batch, seq, hidden, vocab = 2, 64, 256, 4000
+    inp, weight, target = _lm_head_fp8_inputs(batch, seq, hidden, vocab)
+    _, _, _, ref_wgrad = _lm_head_reference(inp, weight, target, batch)
+
+    w = torch.nn.Parameter(weight.clone())
+    w.main_grad = torch.randn(vocab, hidden, device="cuda")
+    w.grad_added_to_main_grad = False
+    initial = w.main_grad.clone()
+    if overwrite:
+        w.overwrite_main_grad = True
+    if main_grad_scale is not None:
+        w.main_grad_scale = main_grad_scale
+    loss, _, _ = lm_head_cross_entropy(
+        inp.clone().requires_grad_(), w, target, batch_size=batch, fuse_wgrad_accumulation=True
+    )
+    loss.backward()
+
+    expected = ref_wgrad.float() * (main_grad_scale or 1.0)
+    if not overwrite:
+        expected = expected + initial
+    torch.testing.assert_close(w.main_grad, expected, rtol=2e-2, atol=1e-4)
+    assert w.grad_added_to_main_grad
+    assert getattr(w, "main_grad_scale_applied", False) == (main_grad_scale is not None)
+
+
+def test_lm_head_cross_entropy_fp8_backward():
+    """FP8 backward GEMMs within FP8 error of the BF16 ones."""
+    batch, seq, hidden, vocab = 2, 128, 512, 4000
+    inp, weight, target = _lm_head_fp8_inputs(batch, seq, hidden, vocab)
+    ref_loss, _, ref_dgrad, ref_wgrad = _lm_head_reference(inp, weight, target, batch)
+
+    x = inp.clone().requires_grad_()
+    w = weight.clone().requires_grad_()
+    loss, loss_sum, _ = lm_head_cross_entropy(
+        x, w, target, batch_size=batch, fp8_backward=True
+    )
+    loss.backward()
+
+    def rel_err(a, b):
+        return ((a.float() - b.float()).norm() / b.float().norm()).item()
+
+    torch.testing.assert_close(loss_sum, ref_loss.sum(), rtol=1e-6, atol=0)
+    assert rel_err(x.grad, ref_dgrad) < 0.05
+    assert rel_err(w.grad, ref_wgrad) < 0.05
