@@ -289,6 +289,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("return_dequantized") = false);
   m.def("bgrad_quantize", transformer_engine::pytorch::bgrad_quantize,
         "Compute bias gradient and quantize", py::arg("input"), py::arg("quantizer"));
+  m.def("nvfp4_gemm_swiglu_rht_amax", transformer_engine::pytorch::nvfp4_gemm_swiglu_rht_amax,
+        "NVFP4 FC1 GEMM with a SwiGLU and NVFP4 RHT-amax epilogue (CuTeDSL); returns whether it ran",
+        py::arg("weight"), py::arg("input"), py::arg("rht_matrix"), py::arg("gate_up"),
+        py::arg("swiglu"), py::arg("amax"));
   m.def("generic_gemm", transformer_engine::pytorch::gemm, "Compute GEMM (matrix-matrix multiply)",
         py::arg("A"), py::arg("transA"), py::arg("B"), py::arg("transB"), py::arg("D"),
         py::arg("quantizer"), py::arg("output_dtype"), py::arg("bias"), py::arg("bias_type"),

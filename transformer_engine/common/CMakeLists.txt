@@ -298,6 +298,7 @@ list(APPEND transformer_engine_cuda_sources
      gemm/cublaslt_batched_gemm.cu
      gemm/cublaslt_gemm.cu
      gemm/cublaslt_grouped_gemm.cu
+     gemm/nvfp4_gemm_swiglu_rht_amax.cu
      normalization/layernorm/ln_bwd_semi_cuda_kernel.cu
      normalization/layernorm/ln_fwd_cuda_kernel.cu
      normalization/rmsnorm/rmsnorm_bwd_semi_cuda_kernel.cu
