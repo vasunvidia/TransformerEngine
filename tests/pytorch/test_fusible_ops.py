@@ -6,6 +6,7 @@ from __future__ import annotations
 
 
 from collections.abc import Iterable, Sequence
+import ctypes
 import io
 import os
 import math
@@ -18,8 +19,10 @@ import transformer_engine
 import torch
 
 import transformer_engine.common.recipe
+from transformer_engine.common import _get_shared_object_file
 import transformer_engine.pytorch as te
 import transformer_engine.pytorch.ops as te_ops
+import transformer_engine_torch as tex
 from transformer_engine.pytorch.ops.basic.grouped_linear import (
     OUTPUT_BUFFER_KEY,
     GRAD_INPUT_BUFFER_KEY,
@@ -35,6 +38,7 @@ from transformer_engine.pytorch.ops.fused import (
     ForwardLinearBiasActivation,
     ForwardLinearBiasAdd,
     ForwardLinearScaleAdd,
+    ForwardLinearSwiGLU,
 )
 from transformer_engine.pytorch import (
     QuantizedTensor,
@@ -4167,6 +4171,76 @@ class TestFusedOps:
         torch.testing.assert_close(dx1_test, x1_ref.grad, **tols)
         torch.testing.assert_close(dx2_test, x2_ref.grad, **tols)
         torch.testing.assert_close(dw_test, w_ref.grad, **tols)
+
+    @pytest.mark.skipif(
+        torch.cuda.get_device_capability() != (10, 7),
+        reason="Fused NVFP4 GEMM + SwiGLU kernel requires SM 10.7",
+    )
+    @pytest.mark.parametrize("in_shape", ((256, -1), (2, 128, -1)))
+    def test_forward_linear_swiglu(
+        self,
+        *,
+        in_shape: Iterable[int],
+        hidden_size: int = 512,
+        ffn_hidden_size: int = 512,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device = "cuda",
+        monkeypatch,
+        request,
+    ) -> None:
+        """Forward NVFP4 GEMM + SwiGLU, bitwise against the unfused ops"""
+        # The backend choice is read from NVTE_ENABLE_CUTEDSL_BACKEND once per process, so
+        # switch it at runtime and restore the environment's choice afterwards
+        core = ctypes.CDLL(str(_get_shared_object_file("core")))
+        core.nvte_set_cutedsl_backend.argtypes = [ctypes.c_int]
+        core.nvte_set_cutedsl_backend(1)
+        flag = os.getenv("NVTE_ENABLE_CUTEDSL_BACKEND", "0")
+        request.addfinalizer(lambda: core.nvte_set_cutedsl_backend(int(not flag.startswith("0"))))
+        in_shape = list(in_shape)[:-1] + [hidden_size]
+        recipe = make_recipe("nvfp4_rht")
+
+        # Random data
+        x = torch.randn(in_shape, dtype=dtype, device=device)
+        dy = torch.randn(in_shape, dtype=dtype, device=device)
+        w1 = torch.randn(2 * ffn_hidden_size, hidden_size, dtype=dtype, device=device) / 16
+        w2 = torch.randn(hidden_size, ffn_hidden_size, dtype=dtype, device=device) / 16
+
+        def run(fused: bool):
+            monkeypatch.setenv("NVTE_FUSED_NVFP4_LINEAR_SWIGLU", "1" if fused else "0")
+            model = te_ops.Sequential(
+                te_ops.BasicLinear(hidden_size, 2 * ffn_hidden_size, device=device, dtype=dtype),
+                te_ops.SwiGLU(),
+                te_ops.BasicLinear(ffn_hidden_size, hidden_size, device=device, dtype=dtype),
+            )
+            with torch.no_grad():
+                model[0].weight.copy_(w1)
+                model[2].weight.copy_(w2)
+            x_ = x.detach().clone().requires_grad_()
+            with te.autocast(recipe=recipe):
+                y = model(x_)
+            y.backward(dy)
+            forward_ops = [op for op, _ in model._module_groups[0]._forward_ops]
+            return y, x_.grad, model[0].weight.grad, model[2].weight.grad, forward_ops
+
+        # Count the calls in which the fused kernel ran
+        fused_kernel = tex.nvfp4_gemm_swiglu_rht_amax
+        fused_calls = []
+
+        def counting_fused_kernel(*args):
+            ran = fused_kernel(*args)
+            fused_calls.append(ran)
+            return ran
+
+        monkeypatch.setattr(tex, "nvfp4_gemm_swiglu_rht_amax", counting_fused_kernel)
+
+        *ref, ref_ops = run(fused=False)
+        assert not fused_calls
+        *test, test_ops = run(fused=True)
+        assert not any(isinstance(op, ForwardLinearSwiGLU) for op in ref_ops)
+        assert isinstance(test_ops[0], ForwardLinearSwiGLU)
+        assert fused_calls == [True]
+        for name, a, b in zip(("y", "dx", "dw1", "dw2"), test, ref):
+            torch.testing.assert_close(a, b, rtol=0, atol=0, msg=f"{name} differs")
 
     @pytest.mark.parametrize("activation", ("relu", "gelu"))
     @pytest.mark.parametrize("out_shape", ((32, 32), (32, 1, 32), (8, 2, 2, 32)))

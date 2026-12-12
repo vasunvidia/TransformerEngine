@@ -563,6 +563,7 @@ class BasicLinear(BasicOperation):
         output_quantizer: Optional[Quantizer] = None,
         input_requires_grad: bool = True,
         weight_requires_grad: bool = True,
+        gemm: Optional[Callable[..., tuple]] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Functional API for forward pass
 
@@ -611,6 +612,9 @@ class BasicLinear(BasicOperation):
         weight_requires_grad: bool, default = True
             Whether the loss gradient w.r.t. the weight tensor is
             required in the backward pass.
+        gemm: callable, default = ``general_gemm``
+            GEMM to call, with the signature of ``general_gemm``. Fused
+            operations pass one that also computes their epilogue.
 
         Returns
         -------
@@ -739,7 +743,9 @@ class BasicLinear(BasicOperation):
         x_async = None
 
         # Perform GEMM
-        y, *_ = general_gemm(
+        if gemm is None:
+            gemm = general_gemm
+        y, *_ = gemm(
             w,
             x,
             out_dtype=dtype,
@@ -1167,9 +1173,16 @@ class BasicLinear(BasicOperation):
 
     @classmethod
     def forward_compute(
-        cls, args: BasicLinearFwdArgs, *, in_custom_op: bool = False
-    ):  # pylint: disable=unused-argument
-        """Shared GEMM and saved tensors, optionally with a fused bias epilogue."""
+        cls,
+        args: BasicLinearFwdArgs,
+        *,
+        in_custom_op: bool = False,  # pylint: disable=unused-argument
+        gemm: Optional[Callable[..., tuple]] = None,
+    ):
+        """Shared GEMM and saved tensors, optionally with a fused bias epilogue.
+
+        ``gemm`` replaces ``general_gemm``; see ``_functional_forward``.
+        """
         output, saved_input, saved_weight = cls._functional_forward(
             input=args.input_,
             weight=args.weight,
@@ -1185,6 +1198,7 @@ class BasicLinear(BasicOperation):
             tensor_parallel_mode=args.tensor_parallel_mode,
             tensor_parallel_group=args.tensor_parallel_group,
             sequence_parallel=args.sequence_parallel,
+            gemm=gemm,
         )
         return (
             output,

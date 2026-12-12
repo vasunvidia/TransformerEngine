@@ -161,6 +161,17 @@ General
                  ``WARN`` emits a warning explaining why CuTeDSL kernels are unavailable and falls back to CUDA kernels. ``ERROR`` raises an error and fails instead.
                  Only effective when the CuTeDSL backend is enabled (see :envvar:`NVTE_ENABLE_CUTEDSL_BACKEND`).
 
+.. envvar:: NVTE_FUSED_NVFP4_LINEAR_SWIGLU
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Fuse a :class:`transformer_engine.pytorch.ops.BasicLinear` followed by a
+                 :class:`transformer_engine.pytorch.ops.SwiGLU` under an NVFP4 recipe into one
+                 CuTeDSL GEMM whose epilogue writes the GEMM output and its SwiGLU and computes
+                 the rowwise and post-RHT amaxes for quantizing the SwiGLU output. Requires
+                 :envvar:`NVTE_ENABLE_CUTEDSL_BACKEND` and an SM 10.7 GPU; unsupported calls run
+                 the unfused operations.
+
 .. envvar:: NVTE_GROUPED_TENSOR_HANDLE_POOL_SIZE_MB
 
    :Type: ``int`` (positive integer)
