@@ -18,6 +18,10 @@ so every cast output is unchanged.
 * :func:`nvfp4_quantize_rowwise_with_amax`: row-wise cast of a tensor that is cast again
   column-wise later (e.g. a linear input saved in high precision for the wgrad GEMM).
 
+A producer may also register only ``max|x|`` with :func:`register_amax` (e.g. the FP8 attention
+forward, whose kernel computes the amax of its output); :func:`take_amax` hands it to a row-wise
+NVFP4 cast of that tensor.
+
 An amax is registered for one tensor object (address, size and version counter) and taken by the
 first eligible cast of that tensor; an entry that is not taken is dropped after a few newer ones.
 Registration only happens when a caller uses one of these producers, so nothing changes otherwise.
@@ -34,6 +38,8 @@ __all__ = [
     "add_with_rht_amax",
     "fused_qkv_rope_backward_with_rht_amax",
     "nvfp4_quantize_rowwise_with_amax",
+    "register_amax",
+    "take_amax",
     "take_rht_amax",
 ]
 
@@ -61,6 +67,7 @@ class _Entry:
 
 _grad_entries: Dict[int, _Entry] = {}
 _saved_entries: Dict[int, _Entry] = {}
+_amax_entries: Dict[int, _Entry] = {}
 
 
 def _register(entries: Dict[int, _Entry], capacity: int, tensor, amax, sign_mask: int) -> None:
@@ -117,6 +124,46 @@ def take_rht_amax(tensor: torch.Tensor, quantizer) -> Optional[Tuple[torch.Tenso
     ):
         return None
     return entry.amax[0:1], entry.amax[1:2]
+
+
+def register_amax(tensor: torch.Tensor, amax: torch.Tensor) -> None:
+    """Register ``amax`` (FP32, one element), the amax of ``tensor`` before its rounding to BF16,
+    for the next row-wise NVFP4 cast of ``tensor``. The amax is rounded to BF16, which makes it
+    equal to the amax of ``tensor`` itself. Tensors other than contiguous BF16 ones are
+    ignored."""
+    if not _is_plain_bf16(tensor):
+        return
+    _register(_amax_entries, _GRAD_CAPACITY, tensor, amax.to(torch.bfloat16).float(), 0)
+
+
+def take_amax(tensor: torch.Tensor, quantizer) -> Optional[torch.Tensor]:
+    """The amax a producer registered for ``tensor`` with :func:`register_amax`, or ``None``.
+
+    The entry is removed. It is returned only if ``tensor`` is unchanged since it was registered
+    and ``quantizer`` is an NVFP4 quantizer for a row-wise-only cast with round-to-nearest,
+    1D blocks, and no amax reduction.
+    """
+    if not _amax_entries or not isinstance(tensor, torch.Tensor):
+        return None
+    entry = _amax_entries.pop(tensor.data_ptr(), None)
+    if entry is None or tensor.numel() != entry.numel or tensor._version != entry.version:
+        return None
+    # pylint: disable=import-outside-toplevel
+    from .tensor.nvfp4_tensor import NVFP4Quantizer
+
+    if (
+        type(quantizer) is not NVFP4Quantizer  # pylint: disable=unidiomatic-typecheck
+        or not quantizer.rowwise_usage
+        or quantizer.columnwise_usage
+        or quantizer.stochastic_rounding
+        or quantizer.with_amax_reduction
+        or quantizer.with_2d_quantization
+        or quantizer.row_scaled_nvfp4
+        or quantizer.nvfp4_use_4over6
+        or (quantizer.with_rht and not quantizer.with_post_rht_amax)
+    ):
+        return None
+    return entry.amax
 
 
 def _addable(a, b) -> bool:
@@ -250,3 +297,4 @@ def _clear() -> None:
     """Drop every registered entry (tests)."""
     _grad_entries.clear()
     _saved_entries.clear()
+    _amax_entries.clear()

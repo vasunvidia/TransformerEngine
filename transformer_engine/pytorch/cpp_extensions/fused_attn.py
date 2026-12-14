@@ -205,6 +205,7 @@ def fused_attn_fwd(
     softmax_offset: torch.Tensor = None,
     return_max_logit: bool = False,
     cuda_graph: bool = False,
+    o_amax: Optional[torch.Tensor] = None,
 ) -> Tuple[Union[torch.Tensor, None], ...]:
     """Fused Attention FWD for separate QKV input.
 
@@ -294,6 +295,9 @@ def fused_attn_fwd(
                       whether to return the maximum attention score
     cuda_graph : bool, default = False
                 whether or not cuda graph capture is enabled.
+    o_amax : torch.Tensor, default = None
+                FP32 tensor of one element. With an FP8 current-scaling ``o_quantizer``, the
+                output stays in ``fake_dtype`` and the kernel writes its amax here.
 
     Returns
     ----------
@@ -397,6 +401,7 @@ def fused_attn_fwd(
         rng_elts_per_thread,
         return_max_logit,
         cuda_graph,
+        o_amax,
     )
 
     if return_max_logit:

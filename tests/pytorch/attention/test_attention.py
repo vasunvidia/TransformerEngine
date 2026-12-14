@@ -28,7 +28,10 @@ from transformer_engine.pytorch import (
     Quantizer,
     is_fp8_available,
     is_bf16_available,
+    is_nvfp4_available,
 )
+from transformer_engine.pytorch import precomputed_rht_amax
+from transformer_engine.pytorch.tensor.nvfp4_tensor import NVFP4Quantizer
 from transformer_engine.pytorch.attention.dot_product_attention import (
     _attention_backends,
 )
@@ -3706,6 +3709,91 @@ def test_dpa_fp8_bwd_cudnn_fe_fallback(
     monkeypatch.setenv("NVTE_DPA_FP8_BWD_CUDNN_FE", "1")
     test = _run_dpa_fp8cs_grads(512, 2, 8, 2, d, mask, steps=1)
     assert cudnn_fe_fp8_bwd_dispatch and not any(cudnn_fe_fp8_bwd_dispatch)
+    for x, r in zip(test, ref):
+        torch.testing.assert_close(x, r, rtol=0, atol=0)
+
+
+def _attention_inputs(s, b, h, hg, d):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    q = torch.randn(s, b, h, d, device="cuda", generator=gen).bfloat16()
+    k = torch.randn(s, b, hg, d, device="cuda", generator=gen).bfloat16()
+    v = torch.randn(s, b, hg, d, device="cuda", generator=gen).bfloat16()
+    out_grad = (torch.randn(s, b, h * d, device="cuda", generator=gen) * 1e-3).bfloat16()
+    return q, k, v, out_grad
+
+
+@pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
+@pytest.mark.skipif(not is_nvfp4_available(), reason="NVFP4 is not supported")
+@pytest.mark.parametrize("s,b,h,hg", [(2048, 2, 16, 4), (512, 1, 8, 8)])
+def test_dpa_fp8_o_amax_for_nvfp4(monkeypatch, cudnn_fe_fp8_bwd_dispatch, request, s, b, h, hg):
+    """NVTE_DPA_FP8_O_AMAX_FOR_NVFP4: the NVFP4 cast of the attention output uses the amax of the
+    FP8 attention kernel and is bitwise equal to the cast that computes it."""
+    monkeypatch.setattr(dpa_backends, "_dpa_fp8_o_amax_for_nvfp4", True)
+    request.addfinalizer(precomputed_rht_amax._clear)
+    _attention_backends["backend_selection_requires_update"] = True
+    dpa = DotProductAttention(h, 128, num_gqa_groups=hg, attn_mask_type="causal")
+    fp8_recipe = recipe.Float8CurrentScaling(fp8_format=recipe.Format.HYBRID, fp8_dpa=True)
+    q, k, v, _ = _attention_inputs(s, b, h, hg, 128)
+    quantizer = NVFP4Quantizer(
+        rowwise=True, columnwise=False, with_rht=True, with_post_rht_amax=True
+    )
+
+    def cast_attention_output(modify: bool):
+        precomputed_rht_amax._clear()
+        with autocast(enabled=True, recipe=fp8_recipe):
+            out = dpa(q, k, v)
+        out = out.detach()
+        entry = precomputed_rht_amax._amax_entries.get(out.data_ptr())
+        assert entry is not None
+        if modify:
+            out.mul_(2)
+        test = quantizer(out)
+        assert not precomputed_rht_amax._amax_entries
+        return entry, out, test
+
+    entry, out, test = cast_attention_output(modify=False)
+    torch.testing.assert_close(entry.amax, out.abs().amax().float().reshape(1), rtol=0, atol=0)
+    ref = quantizer(out.clone())
+    for name in ("_rowwise_data", "_rowwise_scale_inv", "_amax_rowwise"):
+        torch.testing.assert_close(getattr(test, name), getattr(ref, name), rtol=0, atol=0)
+
+    # A tensor changed after the attention kernel computes its own amax
+    _, out, test = cast_attention_output(modify=True)
+    ref = quantizer(out.clone())
+    for name in ("_rowwise_data", "_rowwise_scale_inv", "_amax_rowwise"):
+        torch.testing.assert_close(getattr(test, name), getattr(ref, name), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_fused_attn_skip_unused_rng_state(monkeypatch, cudnn_fe_fp8_bwd_dispatch, fp8):
+    """NVTE_FUSED_ATTN_SKIP_UNUSED_RNG_STATE: without dropout, the forward skips the kernel that
+    writes the RNG state; outputs, gradients and the CUDA generator are unchanged."""
+    if fp8 and not fp8_attn_available:
+        pytest.skip(reason_for_no_fp8_attn)
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
+    s, b, h, hg, d = 512, 2, 8, 2, 128
+    q, k, v, out_grad = _attention_inputs(s, b, h, hg, d)
+    fp8_recipe = recipe.Float8CurrentScaling(fp8_format=recipe.Format.HYBRID, fp8_dpa=True)
+
+    def run(skip: bool):
+        monkeypatch.setenv("NVTE_FUSED_ATTN_SKIP_UNUSED_RNG_STATE", "1" if skip else "0")
+        _attention_backends["backend_selection_requires_update"] = True
+        dpa = DotProductAttention(h, d, num_gqa_groups=hg, attn_mask_type="causal")
+        torch.cuda.manual_seed(seed)
+        qq, kk, vv = [t.clone().requires_grad_() for t in (q, k, v)]
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            with autocast(enabled=fp8, recipe=fp8_recipe):
+                out = dpa(qq, kk, vv)
+            out.backward(out_grad)
+            torch.cuda.synchronize()
+        kernels = {e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA}
+        ran = any("extract_seed_and_offset" in name for name in kernels)
+        after = torch.rand(16, device="cuda")
+        return (out, qq.grad, kk.grad, vv.grad, after), ran
+
+    ref, ref_ran = run(skip=False)
+    test, test_ran = run(skip=True)
+    assert ref_ran and not test_ran
     for x, r in zip(test, ref):
         torch.testing.assert_close(x, r, rtol=0, atol=0)
 
