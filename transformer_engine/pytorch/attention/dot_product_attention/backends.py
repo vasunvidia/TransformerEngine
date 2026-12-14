@@ -56,6 +56,7 @@ from transformer_engine.pytorch.cpp_extensions.fused_attn import (
     fused_attn_bwd,
 )
 from transformer_engine.pytorch.quantization import get_fp8_torch_dtype, FP8GlobalStateManager
+from transformer_engine.pytorch.precomputed_rht_amax import register_amax
 from transformer_engine.pytorch.distributed import get_distributed_world_size
 from transformer_engine.pytorch.attention.custom_ops import (
     convert_bshd_to_thd,
@@ -301,6 +302,8 @@ else:
 
 # Float8CurrentScaling: fused_attn_bwd takes O in FP8 by default, this flag allows it in F16
 _dpa_fp8_cs_o_in_f16 = os.getenv("NVTE_DPA_FP8CS_O_in_F16", "1") == "1"
+# Register the amax of the high-precision FP8 attention output for its NVFP4 cast
+_dpa_fp8_o_amax_for_nvfp4 = os.getenv("NVTE_DPA_FP8_O_AMAX_FOR_NVFP4", "0") == "1"
 
 
 def _qkv_quantizer_type(qkv_quantizer):
@@ -1912,6 +1915,11 @@ def _fused_attn_forward_impl(
             dP_quantizer,
         )
 
+        # The kernel computes the amax of a high-precision O; keep it for the cast of O
+        o_amax = None
+        if _dpa_fp8_o_amax_for_nvfp4 and qkv_type == "current" and not is_output_fp8:
+            o_amax = torch.empty(1, dtype=torch.float32, device=q_fp8.device)
+
         # out_:
         # DelayedScaling:       Float8Tensor; dtype = torch.float16 or torch.bfloat16
         #                                     fp8_dtype = DType.kFloat8E4M3
@@ -1949,6 +1957,7 @@ def _fused_attn_forward_impl(
             args.rng_gen,
             args.softmax_offset,
             cuda_graph=is_graph_capturing(),
+            o_amax=o_amax,
         )
 
         # out_fp8: Float8Tensor/MXFP8Tensor; dtype = torch.float16 or torch.bfloat16
@@ -1986,6 +1995,9 @@ def _fused_attn_forward_impl(
             dO_quantizer,
             dP_quantizer,
         )
+
+        if o_amax is not None:
+            register_amax(out_f16, o_amax)
 
         # return appropriate tensors
         out_ret = out_fp8 if is_output_fp8 else out_f16
