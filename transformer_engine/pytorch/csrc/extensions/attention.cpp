@@ -6,6 +6,7 @@
 
 #include "../extensions.h"
 #include "common.h"
+#include "common/util/system.h"
 #include "pybind.h"
 
 namespace transformer_engine::pytorch {
@@ -131,7 +132,8 @@ std::vector<py::object> fused_attn_fwd(
     const std::optional<at::Tensor> page_table_k, const std::optional<at::Tensor> page_table_v,
     py::handle s_quantizer, py::handle o_quantizer, const std::optional<at::Tensor> Bias,
     const std::optional<at::Tensor> SoftmaxOffset, const std::optional<at::Generator> rng_gen,
-    size_t rng_elts_per_thread, bool return_max_logit, bool cuda_graph) {
+    size_t rng_elts_per_thread, bool return_max_logit, bool cuda_graph,
+    const std::optional<at::Tensor> o_amax) {
   // Ensure that cuDNN handle is created on the correct device,
   // overriding torch.cuda.set_device calls from user side.
   // Assumes all tensors passed are on the same device.
@@ -160,8 +162,18 @@ std::vector<py::object> fused_attn_fwd(
   AttentionShape o_parsed(q_format, o_shape_tmp.data());
   o_parsed.to_format(o_format, o_shape.data());
   const DType fake_dtype_te = GetTransformerEngineDType(fake_dtype);
-  auto [te_O, py_O, o_amax_buf] =
-      quantizer_helper(o_quantizer, o_shape, fake_dtype_te, true, std::nullopt);
+  TensorWrapper te_O;
+  py::object py_O;
+  if (o_amax.has_value() && detail::IsFloat8CurrentScalingQuantizers(o_quantizer.ptr())) {
+    // High-precision O whose amax the kernel writes into a caller-owned buffer
+    NVTE_CHECK(o_amax->scalar_type() == at::kFloat && o_amax->numel() == 1 && o_amax->is_cuda(),
+               "o_amax must be a CUDA float32 tensor with one element.");
+    std::tie(te_O, py_O) = NoneQuantizer(py::none()).create_tensor(o_shape, fake_dtype_te);
+    te_O.set_amax(o_amax->data_ptr(), DType::kFloat32, std::vector<size_t>{1});
+  } else {
+    std::tie(te_O, py_O, std::ignore) =
+        quantizer_helper(o_quantizer, o_shape, fake_dtype_te, true, std::nullopt);
+  }
 
   // construct NVTE tensors
   TensorWrapper te_Bias;
@@ -237,7 +249,12 @@ std::vector<py::object> fused_attn_fwd(
   at::PhiloxCudaState philox_args = init_philox_state(gen, rng_elts_per_thread);
   auto options = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA);
   auto rng_state = torch::empty({2}, options);
-  philox_unpack(philox_args, static_cast<int64_t *>(rng_state.data_ptr()));
+  // Without dropout the kernels never read the seed and offset; the generator still advances so
+  // that later random numbers are unchanged
+  if (p_dropout > 0.f ||
+      !transformer_engine::getenv<bool>("NVTE_FUSED_ATTN_SKIP_UNUSED_RNG_STATE")) {
+    philox_unpack(philox_args, static_cast<int64_t *>(rng_state.data_ptr()));
+  }
   auto te_rng_state = makeTransformerEngineTensor(rng_state);
 
   // create auxiliary output tensors
