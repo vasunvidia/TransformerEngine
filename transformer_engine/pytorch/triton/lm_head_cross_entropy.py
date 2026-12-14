@@ -54,7 +54,7 @@ def cross_entropy_grad_inplace(
     ignore_idx: int = -100,
     write_grad: bool = True,
     block_size: int = _FWD_BLOCK_SIZE,
-    grad_block_size: int = 16384,
+    grad_block_size: int = 2048,
     num_warps: int = _FWD_NUM_WARPS,
 ) -> None:
     """Cross-entropy loss per token, overwriting the logits with their gradient.
@@ -81,7 +81,8 @@ def cross_entropy_grad_inplace(
     block_size, grad_block_size, num_warps : int
         Kernel tiling of the statistics and gradient passes. The defaults accumulate the softmax
         statistics in the order of ``parallel_cross_entropy``'s forward, which the bitwise equality
-        of the gradients requires.
+        of the gradients requires. The gradient pass is elementwise, so its tiling only changes the
+        speed.
     """
     n_rows, n_cols = logits.shape
     if logits.stride(1) != 1:
