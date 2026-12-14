@@ -9,6 +9,7 @@
 # Due to the structure of NVFP4Quantizer, we need to test the RHT functionality
 # together with the quantization functionality.
 
+import ctypes
 import functools
 import os
 
@@ -17,6 +18,7 @@ import transformer_engine_torch as tex
 from transformer_engine.pytorch import NVFP4Quantizer
 from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import NVFP4QuantizerRef
 from transformer_engine.pytorch.custom_recipes import reference_utils
+from transformer_engine.common import _get_shared_object_file
 from transformer_engine.common.recipe import NVFP4BlockScaling
 
 import pytest
@@ -586,3 +588,60 @@ def test_swiglu_op_nvfp4_rht_fused_amax(monkeypatch: pytest.MonkeyPatch) -> None
     for a, b in zip(out, ref):
         _assert_bitwise_equal(a, b)
     _skip_if_fused_dswiglu_rht_amax_not_built(tokens, ffn_hidden)
+
+
+# Kernels of the RHT + NVFP4 cast: the CUTLASS kernel and the CuTeDSL backend
+_CUTLASS_RHT_CAST_KERNEL = "row_col_rht_gemm"
+_CUTEDSL_RHT_CAST_KERNEL = "RhtCastNvfp4Kernel"
+
+
+def _set_cutedsl_backend(enabled: bool) -> None:
+    """Switch the CuTeDSL backend at runtime (NVTE_ENABLE_CUTEDSL_BACKEND is read once)."""
+    core = ctypes.CDLL(str(_get_shared_object_file("core")))
+    core.nvte_set_cutedsl_backend.argtypes = [ctypes.c_int]
+    core.nvte_set_cutedsl_backend(int(enabled))
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability() != (10, 7), reason="CuTeDSL RHT cast is for SM 10.7"
+)
+@pytest.mark.parametrize(
+    "M, N", [(128, 128), (256, 384), (1024, 4096), (8192, 4096), (16384, 14336)]
+)
+@pytest.mark.parametrize("stochastic_rounding", [False, True], ids=["rn", "sr"])
+@pytest.mark.parametrize("swizzled_scale", [False, True], ids=["compact", "swizzled"])
+def test_rht_cast_cutedsl_backend(
+    M: int, N: int, stochastic_rounding: bool, swizzled_scale: bool, request: pytest.FixtureRequest
+) -> None:
+    """The CuTeDSL RHT + NVFP4 cast is bitwise equal to the CUTLASS kernel."""
+    pytest.importorskip("tvm_ffi")
+    request.addfinalizer(
+        lambda: _set_cutedsl_backend(
+            not os.getenv("NVTE_ENABLE_CUTEDSL_BACKEND", "0").startswith("0")
+        )
+    )
+    gen = torch.Generator(device="cuda")
+    gen.manual_seed(M + N)
+    x = (torch.randn(M, N, device="cuda", generator=gen) * 4).to(torch.bfloat16)
+    quantizer = _make_rht_quantizer(stochastic_rounding, swizzled_scale)
+
+    def quantize(cutedsl: bool):
+        _set_cutedsl_backend(cutedsl)
+        torch.cuda.manual_seed(1234)
+        return _run_and_list_cuda_kernels(lambda: quantizer(x))
+
+    ref, ref_kernel_names = quantize(cutedsl=False)
+    out, out_kernel_names = quantize(cutedsl=True)
+    assert _ran(_CUTLASS_RHT_CAST_KERNEL, ref_kernel_names)
+    assert _ran(_CUTEDSL_RHT_CAST_KERNEL, out_kernel_names), out_kernel_names
+    assert not _ran(_CUTLASS_RHT_CAST_KERNEL, out_kernel_names)
+    for name in (
+        "_rowwise_data",
+        "_columnwise_data",
+        "_amax_rowwise",
+        "_amax_columnwise",
+        "_rowwise_scale_inv",
+        "_columnwise_scale_inv",
+    ):
+        _assert_bitwise_equal(getattr(out, name), getattr(ref, name))
