@@ -24,6 +24,9 @@
 #include "common/util/ptx.cuh"
 #include "common/utils.cuh"
 #include "customized_pipeline.cuh"
+#ifdef NVTE_WITH_CUTEDSL
+#include "rht_cast_nvfp4_cutedsl.cuh"
+#endif
 #include "cutlass/arch/barrier.h"
 #include "cutlass/arch/reg_reconfig.h"
 #include "cutlass/cluster_launch.hpp"
@@ -1296,6 +1299,13 @@ void hadamard_transform_cast_fusion(const Tensor &input_, Tensor &output_,
                "Shape of the RNG state should be [2], but got ", rng_state_tensor.data.shape);
     rng_state = reinterpret_cast<const size_t *>(rng_state_tensor.data.dptr);
   }
+
+#ifdef NVTE_WITH_CUTEDSL
+  if (cutedsl_backend::rht_cast_nvfp4_cutedsl(input_, output_, hadamard_matrix_, quant_config,
+                                              rng_state, stream)) {
+    return;
+  }
+#endif
 
   // Template arguments
   using TA = cute::bfloat16_t;
