@@ -112,7 +112,8 @@ std::tuple<at::Tensor, at::Tensor> moe_unpermute_bwd(at::Tensor input_bwd, at::T
  * Attention
  **************************************************************************************************/
 
-at::Tensor fused_attn_rng_state(const std::optional<at::Generator> rng_gen, size_t elts_per_thread);
+at::Tensor fused_attn_rng_state(const std::optional<at::Generator> rng_gen, size_t elts_per_thread,
+                                bool write_state);
 
 std::tuple<at::Tensor, at::Tensor> cu_seqlens_to_actual_seqlens(const at::Tensor &cu_seqlens_q,
                                                                 const at::Tensor &cu_seqlens_kv,

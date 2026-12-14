@@ -299,6 +299,12 @@ FP8 Configuration
    :Default: ``1``
    :Description: When FP8 attention is enabled in PyTorch or JAX, control whether the backward pass also uses FP8. ``1`` = FP8 forward and backward, ``0`` = FP8 forward and FP16/BF16 backward.
 
+.. envvar:: NVTE_FUSED_ATTN_SKIP_UNUSED_RNG_STATE
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: In the FusedAttention forward with zero dropout, do not write the random seed and offset into the RNG state tensor, which the kernels then never read. The CUDA generator still advances, so later random numbers are unchanged; this saves one small kernel per attention forward.
+
 .. envvar:: NVTE_DPA_FP8CS_O_in_F16
 
    :Type: ``int`` (0 or 1)
@@ -314,6 +320,12 @@ FP8 Configuration
    :Type: ``int`` (0 or 1)
    :Default: ``0``
    :Description: Run the FP8 backward of FusedAttention with cuDNN frontend's CuTe DSL kernels (``cudnn.sdpa.bwd.sdpa_fp8_backward``, SM107 only) instead of cuDNN's FP8 attention backward graph. Applies to Float8CurrentScaling with :envvar:`NVTE_DPA_FP8CS_O_in_F16` ``= 1``, BF16 gradients, causal mask, head dimension 128, SBHD or BSHD layout, equal query and key/value sequence lengths that are a multiple of 256, no dropout, bias, padding or sliding window, and non-deterministic mode (dQ is accumulated with unordered FP32 reductions); other calls use cuDNN's graph. The kernels use the same FP8 quantization points and scales as cuDNN's graph but are not bitwise equal to it. Requires a cuDNN frontend Python package that provides ``cudnn.sdpa.bwd.sdpa_fp8_backward``.
+
+.. envvar:: NVTE_DPA_FP8_O_AMAX_FOR_NVFP4
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: For Float8CurrentScaling in FusedAttention with an FP16/BF16 output, keep the output amax that the FP8 attention kernel computes and use it, rounded to BF16, for the next row-wise NVFP4 cast of the output (e.g. the input of the output projection under the ``NVFP4BlockScaling`` recipe), so that this cast does not compute the amax again. Applies to BF16 outputs and to NVFP4 quantizers with only row-wise usage, round-to-nearest, 1D blocks and no amax reduction; other casts are unchanged. Results are bitwise identical.
 
 .. envvar:: NVTE_DPA_FP8_RECIPE
 

@@ -649,7 +649,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("alignment"), py::call_guard<py::gil_scoped_release>());
   m.def("fused_attn_rng_state", &transformer_engine::pytorch::fused_attn_rng_state,
         "Reserve and unpack the CUDA generator's Philox state", py::arg("generator"),
-        py::arg("elts_per_thread"));
+        py::arg("elts_per_thread"), py::arg("write_state") = true);
   m.def("cu_seqlens_to_actual_seqlens", &transformer_engine::pytorch::cu_seqlens_to_actual_seqlens,
         "Convert and pad cumulative Q and KV sequence lengths", py::arg("cu_seqlens_q"),
         py::arg("cu_seqlens_kv"), py::arg("max_batch"), py::call_guard<py::gil_scoped_release>());
