@@ -57,6 +57,26 @@ def _register_ep_backends() -> bool:
     return True
 
 
+def get_rht_cast_nvfp4_function(
+    fn_name: str, stochastic_rounding: bool, swizzled_scales: bool, philox_rounds: int
+) -> bool:
+    """Compile and register the RHT + NVFP4 cast kernel (see its module).
+
+    Imported on first use: the kernel needs CUTLASS DSL's SM 10.7 support, which not every
+    install has, and that must not keep the other backends from registering.
+    """
+    try:
+        from transformer_engine.common.CuTeDSL.cast.nvfp4 import (  # pylint: disable=import-outside-toplevel
+            rht_cast_nvfp4,
+        )
+    except ImportError as e:
+        logger.warning("CuTeDSL RHT + NVFP4 cast is unavailable, using the CUTLASS kernel: %s", e)
+        return False
+    return rht_cast_nvfp4.get_rht_cast_nvfp4_function(
+        fn_name, stochastic_rounding, swizzled_scales, philox_rounds
+    )
+
+
 def _register_core_backends() -> bool:
     """Register the general CuTeDSL quantization backends and return whether that succeeded."""
     try:
@@ -67,6 +87,7 @@ def _register_core_backends() -> bool:
             get_mxfp8_dequantization_function,
             get_mxfp8_requantization_function,
             get_nvfp4_quantization_function,
+            get_rht_cast_nvfp4_function,
         ):
             tvm_ffi.register_global_func(entrypoint.__name__, entrypoint, override=True)
     except Exception as e:  # pylint: disable=broad-exception-caught
