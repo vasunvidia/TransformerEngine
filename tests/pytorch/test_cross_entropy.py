@@ -20,6 +20,10 @@ from transformer_engine.pytorch import (
     is_mxfp8_available,
     parallel_cross_entropy,
 )
+from transformer_engine.pytorch.triton.lm_head_fp8_backward import (
+    cross_entropy_fp8_grad,
+    lm_head_fp8_backward,
+)
 from transformer_engine.pytorch.module.base import _quantized_grad_output_matches
 from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from transformer_engine.pytorch.tensor.float8_tensor import Float8CurrentScalingQuantizer
@@ -1189,3 +1193,382 @@ def test_parallel_cross_entropy_leading_neg_inf_block():
     expected_grad[0, 1] = float("nan")
     torch.testing.assert_close(loss, expected_loss, equal_nan=True)
     torch.testing.assert_close(logits.grad, expected_grad, equal_nan=True)
+
+
+class _CountLaunches:
+    """Stand-in for a Triton kernel that counts its launches."""
+
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.launches = 0
+
+    def __getitem__(self, grid):
+        self.launches += 1
+        return self.kernel[grid]
+
+
+def _spy_backward_kernels(monkeypatch):
+    """Count launches of the row and the chunked backward kernel."""
+
+    row = _CountLaunches(triton_cross_entropy.cross_entropy_backward_kernel)
+    chunked = _CountLaunches(triton_cross_entropy.cross_entropy_backward_chunked_kernel)
+    monkeypatch.setattr(triton_cross_entropy, "cross_entropy_backward_kernel", row)
+    monkeypatch.setattr(triton_cross_entropy, "cross_entropy_backward_chunked_kernel", chunked)
+    return row, chunked
+
+
+def _bits(tensor):
+    """The raw bits of a BF16 or FP32 tensor, for exact comparisons (NaN included)."""
+
+    return tensor.view(torch.int16 if tensor.element_size() == 2 else torch.int32)
+
+
+def _chunked_bwd_logits(shape, dtype):
+    """Logits whose rows exercise the per-element edge cases of the backward."""
+
+    torch.manual_seed(2024)
+    values = torch.randn(shape, device="cuda") * 3
+    vocab = shape[-1]
+    values[0, 0] = -110.0  # exp(x - m) underflows to subnormals and zero ...
+    values[0, 0, 5] = 0.0  # ... next to the maximum
+    values[0, 1] = torch.linspace(-150.0, 0.0, vocab, device="cuda")
+    values[0, 2] = 0.0  # a constant row
+    values[1, 0, vocab // 2] = float("nan")  # a NaN row
+    values[1, 1, vocab - 1] = float("inf")  # an infinite maximum
+    return values.to(dtype)
+
+
+def _chunked_bwd_targets(shape, ignore_idx=-100):
+    """Targets on chunk edges, at both ends of the vocabulary and ignored rows."""
+
+    vocab = shape[-1]
+    target = torch.randint(0, vocab, shape[:-1], device="cuda")
+    flat = target.view(-1)
+    edges = [0, vocab - 1, 2047, 2048, 4095, 4096, 4097, 8191, 8192]
+    edges = [c for c in edges if c < vocab]
+    flat[3 : 3 + len(edges)] = torch.tensor(edges, device="cuda")
+    flat[-1] = ignore_idx
+    flat[-4] = ignore_idx
+    return target
+
+
+def _ce_loss_and_grad(values, target, label_smoothing, reduce_loss, overwrite_input):
+    logits = values.clone().requires_grad_()
+    loss = parallel_cross_entropy(
+        logits, target, label_smoothing, reduce_loss, overwrite_input=overwrite_input
+    )
+    torch.manual_seed(5)
+    external_grad = torch.rand_like(loss) + 0.5
+    loss.backward(external_grad)
+    return loss.detach(), logits.grad
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("vocab", [128256, 50257, 8192, 4097, 1000])
+@pytest.mark.parametrize("reduce_loss", [False, True], ids=["none", "mean"])
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.1], ids=["plain", "smoothed"])
+@pytest.mark.parametrize("overwrite_input", [False, True], ids=["safe", "destructive"])
+def test_chunked_backward_is_bitwise_identical(
+    monkeypatch, dtype, vocab, reduce_loss, label_smoothing, overwrite_input
+):
+    """NVTE_CROSS_ENTROPY_CHUNKED_BWD=1 launches the chunked backward kernel and gives the bits of
+    the row kernel's gradient, with ignored rows, targets on chunk edges, subnormal, NaN and
+    infinite values, label smoothing and a reduced loss."""
+
+    shape = (3, 7, vocab)
+    values = _chunked_bwd_logits(shape, dtype)
+    target = _chunked_bwd_targets(shape)
+
+    row, chunked = _spy_backward_kernels(monkeypatch)
+    monkeypatch.delenv("NVTE_CROSS_ENTROPY_CHUNKED_BWD", raising=False)
+    ref_loss, ref_grad = _ce_loss_and_grad(
+        values, target, label_smoothing, reduce_loss, overwrite_input
+    )
+    assert (row.launches, chunked.launches) == (1, 0)
+
+    monkeypatch.setenv("NVTE_CROSS_ENTROPY_CHUNKED_BWD", "1")
+    loss, grad = _ce_loss_and_grad(values, target, label_smoothing, reduce_loss, overwrite_input)
+    assert (row.launches, chunked.launches) == (1, 1)
+
+    assert torch.equal(_bits(loss), _bits(ref_loss))
+    assert torch.equal(_bits(grad), _bits(ref_grad))
+    # The special rows really occur.
+    assert torch.isnan(grad[1, 0]).any()
+    assert (grad[2, 6] == 0).all() and (grad[2, 3] == 0).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("rank", [0, 1, 2])
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.1], ids=["plain", "smoothed"])
+def test_chunked_backward_vocab_shard(monkeypatch, dtype, rank, label_smoothing):
+    """With a vocabulary shard (tensor parallelism), the chunked kernel subtracts the target term
+    only on the rank that holds the target column, as the row kernel does."""
+
+    world_size, vocab = 3, 9000
+    shape = (2, 9, vocab)
+    values = _chunked_bwd_logits(shape, dtype)
+    target = torch.randint(0, world_size * vocab, shape[:-1], device="cuda")
+    target.view(-1)[:6] = torch.tensor(
+        [rank * vocab, rank * vocab + vocab - 1, rank * vocab + 4096, 0, 2 * vocab, -100],
+        device="cuda",
+    )
+    _, saved, stats, target, n_non_ignore, _, _, _ = triton_cross_entropy.cross_entropy_forward(
+        values.clone(), target, label_smoothing, False, None, -100, True
+    )
+    grad_output = torch.rand(shape[:-1], device="cuda")
+
+    row, chunked = _spy_backward_kernels(monkeypatch)
+    grads = {}
+    for mode in ("0", "1"):
+        monkeypatch.setenv("NVTE_CROSS_ENTROPY_CHUNKED_BWD", mode)
+        grads[mode] = triton_cross_entropy.cross_entropy_backward(
+            saved.clone(),
+            stats,
+            target,
+            n_non_ignore,
+            grad_output,
+            label_smoothing,
+            False,
+            rank,
+            world_size,
+            -100,
+        )
+    assert (row.launches, chunked.launches) == (1, 1)
+    assert torch.equal(_bits(grads["1"]), _bits(grads["0"]))
+
+
+def test_chunked_backward_cuda_graph(monkeypatch):
+    """The chunked backward can be captured and replayed in a CUDA graph."""
+
+    monkeypatch.setenv("NVTE_CROSS_ENTROPY_CHUNKED_BWD", "1")
+    shape = (4, 3, 20000)
+    values = _chunked_bwd_logits(shape, torch.bfloat16)
+    target = _chunked_bwd_targets(shape)
+    external_grad = torch.rand(shape[:-1], device="cuda") + 0.5
+
+    def step(logits):
+        loss = parallel_cross_entropy(logits, target, overwrite_input=True)
+        loss.backward(external_grad)
+
+    row, chunked = _spy_backward_kernels(monkeypatch)
+    eager_logits = values.clone().requires_grad_()
+    step(eager_logits)
+
+    static_logits = values.clone().requires_grad_()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        step(static_logits)
+    torch.cuda.current_stream().wait_stream(stream)
+    static_logits.grad = None
+    with torch.no_grad():
+        static_logits.copy_(values)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step(static_logits)
+    with torch.no_grad():
+        static_logits.copy_(values)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert (row.launches, chunked.launches) == (0, 3)  # eager, warm-up, capture
+    assert torch.equal(_bits(static_logits.grad), _bits(eager_logits.grad))
+
+
+def test_chunked_backward_rejects_unknown_mode(monkeypatch):
+    """NVTE_CROSS_ENTROPY_CHUNKED_BWD accepts 0 and 1 only."""
+
+    monkeypatch.setenv("NVTE_CROSS_ENTROPY_CHUNKED_BWD", "2")
+    logits = torch.randn(2, 3, 50, device="cuda", requires_grad=True)
+    target = torch.zeros((2, 3), dtype=torch.int64, device="cuda")
+    loss = parallel_cross_entropy(logits, target)
+    with pytest.raises(ValueError, match="NVTE_CROSS_ENTROPY_CHUNKED_BWD"):
+        loss.sum().backward()
+
+
+def _lm_head_fp8_inputs(batch, seq, hidden, vocab, n_ignored=5, seed=1234):
+    """Sequence-first LM-head inputs: [s * b, H] input, [V, H] weight, [b, s] targets."""
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    inp = torch.randn(seq * batch, hidden, generator=gen, device="cuda").to(torch.bfloat16)
+    weight = (0.05 * torch.randn(vocab, hidden, generator=gen, device="cuda")).to(torch.bfloat16)
+    target = torch.randint(0, vocab, (batch, seq), generator=gen, device="cuda")
+    target[0, torch.randperm(seq, generator=gen, device="cuda")[:n_ignored]] = -100
+    return inp, weight, target
+
+
+def _reference_cross_entropy(logits, target, batch):
+    """Per-token loss [b, s] and the gradient of its mean over tokens, rows in [s, b] order."""
+    tgt = target.t().reshape(-1)
+    ref_logits = logits.float().requires_grad_()
+    loss = torch.nn.functional.cross_entropy(ref_logits, tgt, reduction="none")
+    n_tokens = (tgt != -100).sum()
+    (loss.sum() / n_tokens).backward()
+    return loss.detach().reshape(-1, batch).t(), ref_logits.grad, 1.0 / n_tokens.float()
+
+
+@pytest.mark.parametrize("vocab", [4000, 128256])
+def test_cross_entropy_fp8_grad(vocab):
+    """Loss as in float32 and an E4M3 row-scaled gradient within one E4M3 step of the exact one."""
+    batch, seq = 2, 64
+    inp, weight, target = _lm_head_fp8_inputs(batch, seq, 256, vocab)
+    logits = inp @ weight.t()
+    ref_loss, ref_grad, grad_scale = _reference_cross_entropy(logits, target, batch)
+
+    loss = torch.empty((batch, seq), dtype=torch.float32, device="cuda")
+    scale = grad_scale.reshape(1).cuda()
+    dlogits, row_scale = cross_entropy_fp8_grad(logits, target, loss, scale, batch)
+
+    assert dlogits.dtype == torch.float8_e4m3fn and row_scale.shape == (seq * batch,)
+    torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-5)
+    ignored = target.t().reshape(-1) == -100
+    assert torch.all(row_scale[ignored] == 0) and torch.all(dlogits[ignored].float() == 0)
+    grad = dlogits.float() * row_scale[:, None]
+    # Stochastic rounding picks one of the two neighbouring E4M3 values: the error is below one
+    # E4M3 step, 2^-3 relative for normal values and 2^-9 of the row scale for subnormal ones.
+    bound = torch.maximum(ref_grad.abs() / 8, row_scale[:, None] / 512) * (1 + 1e-5) + 1e-12
+    assert torch.all((grad - ref_grad).abs() <= bound)
+
+
+def test_cross_entropy_fp8_grad_stochastic_rounding():
+    """The rounding is reproducible from the generator state, fresh per call and unbiased."""
+    batch, seq = 1, 32
+    inp, weight, target = _lm_head_fp8_inputs(batch, seq, 256, 4000, n_ignored=0)
+    logits = inp @ weight.t()
+    _, ref_grad, grad_scale = _reference_cross_entropy(logits, target, batch)
+    loss = torch.empty((batch, seq), dtype=torch.float32, device="cuda")
+    scale = grad_scale.reshape(1).cuda()
+
+    torch.cuda.manual_seed(7)
+    first, row_scale = cross_entropy_fp8_grad(logits, target, loss, scale, batch)
+    second, _ = cross_entropy_fp8_grad(logits, target, loss, scale, batch)
+    torch.cuda.manual_seed(7)
+    repeat, _ = cross_entropy_fp8_grad(logits, target, loss, scale, batch)
+    assert torch.equal(first.view(torch.uint8), repeat.view(torch.uint8))
+    assert not torch.equal(first.view(torch.uint8), second.view(torch.uint8))
+
+    draws = 256
+    mean = torch.zeros_like(ref_grad)
+    for _ in range(draws):
+        dlogits, _ = cross_entropy_fp8_grad(logits, target, loss, scale, batch)
+        mean += dlogits.float() * row_scale[:, None]
+    mean /= draws
+    single = (first.float() * row_scale[:, None] - ref_grad).norm()
+    # Unbiased rounding: averaging N draws shrinks the error by about sqrt(N) = 16
+    assert (mean - ref_grad).norm() < single / 8
+
+
+@pytest.mark.parametrize("use_main_grad", [False, True], ids=["grad", "main_grad"])
+def test_lm_head_fp8_backward(use_main_grad):
+    """FP8 dgrad/wgrad against float32 GEMMs of the dequantized gradient."""
+    batch, seq, hidden, vocab = 2, 128, 512, 4000
+    inp, weight, target = _lm_head_fp8_inputs(batch, seq, hidden, vocab)
+    logits = inp @ weight.t()
+    _, _, grad_scale = _reference_cross_entropy(logits, target, batch)
+    loss = torch.empty((batch, seq), dtype=torch.float32, device="cuda")
+    dlogits, row_scale = cross_entropy_fp8_grad(
+        logits, target, loss, grad_scale.reshape(1).cuda(), batch
+    )
+    grad = dlogits.float() * row_scale[:, None]
+    dgrad_scale = torch.tensor([0.5], device="cuda")
+    ref_dgrad = (grad @ weight.float()) * 0.5
+    ref_wgrad = grad.t() @ inp.float()
+
+    main_grad = None
+    if use_main_grad:
+        main_grad = torch.randn(vocab, hidden, device="cuda")
+        initial = main_grad.clone()
+    dgrad, wgrad = lm_head_fp8_backward(
+        inp, weight, dlogits, row_scale, dgrad_scale, main_grad=main_grad
+    )
+    if use_main_grad:
+        assert wgrad is None
+        wgrad = main_grad - initial
+    else:
+        assert wgrad.dtype == weight.dtype
+    assert dgrad.dtype == inp.dtype
+
+    def rel_err(a, b):
+        return ((a.float() - b).norm() / b.norm()).item()
+
+    # Per-tensor E4M3 weight (dgrad) and stochastically rounded E4M3 input (wgrad)
+    assert rel_err(dgrad, ref_dgrad) < 0.05
+    assert rel_err(wgrad, ref_wgrad) < 0.05
+
+    if use_main_grad:
+        # Accumulate and overwrite from the same generator state
+        before = main_grad.clone()
+        torch.cuda.manual_seed(11)
+        lm_head_fp8_backward(inp, weight, dlogits, row_scale, dgrad_scale, main_grad, True)
+        accumulated = main_grad.clone()
+        torch.cuda.manual_seed(11)
+        lm_head_fp8_backward(inp, weight, dlogits, row_scale, dgrad_scale, main_grad, False)
+        torch.testing.assert_close(accumulated, before + main_grad, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("main_grad_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_lm_head_fp8_backward_wgrad_alpha(main_grad_dtype):
+    """A power-of-two wgrad_alpha (e.g. a data-parallel 1/dp folded into the GEMM) equals scaling
+    the written weight gradient afterwards, bitwise; the input gradient is unchanged."""
+    batch, seq, hidden, vocab = 2, 128, 512, 4000
+    inp, weight, target = _lm_head_fp8_inputs(batch, seq, hidden, vocab)
+    logits = inp @ weight.t()
+    loss = torch.empty((batch, seq), dtype=torch.float32, device="cuda")
+    scale = torch.tensor([1.0 / (batch * seq)], device="cuda")
+    dlogits, row_scale = cross_entropy_fp8_grad(logits, target, loss, scale, batch)
+    alpha = 2.0**-3
+
+    def run(wgrad_alpha, main_grad):
+        torch.cuda.manual_seed(13)
+        return lm_head_fp8_backward(
+            inp,
+            weight,
+            dlogits,
+            row_scale,
+            main_grad=main_grad,
+            accumulate=False,
+            wgrad_alpha=wgrad_alpha,
+        )
+
+    plain = torch.full((vocab, hidden), float("nan"), dtype=main_grad_dtype, device="cuda")
+    scaled = torch.full_like(plain, float("nan"))
+    dgrad_plain, _ = run(1.0, plain)
+    dgrad_scaled, _ = run(alpha, scaled)
+    assert torch.equal(dgrad_plain, dgrad_scaled)
+    assert torch.equal(scaled, plain * alpha)
+
+    _, wgrad_plain = run(1.0, None)
+    _, wgrad_scaled = run(alpha, None)
+    assert torch.equal(wgrad_scaled, wgrad_plain * alpha)
+
+
+def test_lm_head_fp8_backward_cuda_graph():
+    """A CUDA graph replay draws fresh rounding noise and equals eager execution from the same
+    generator state."""
+    batch, seq, hidden, vocab = 2, 64, 256, 4000
+    inp, weight, target = _lm_head_fp8_inputs(batch, seq, hidden, vocab)
+    logits = inp @ weight.t()
+    scale = torch.tensor([1.0 / (batch * seq)], device="cuda")
+    loss = torch.empty((batch, seq), dtype=torch.float32, device="cuda")
+
+    def step():
+        dlogits, row_scale = cross_entropy_fp8_grad(logits, target, loss, scale, batch)
+        return (dlogits,) + lm_head_fp8_backward(inp, weight, dlogits, row_scale)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = step()
+
+    torch.cuda.manual_seed(5)
+    graph.replay()
+    first = [t.clone() for t in static_out]
+    graph.replay()
+    assert not torch.equal(first[0].view(torch.uint8), static_out[0].view(torch.uint8))
+    assert not torch.equal(first[2], static_out[2])
+    torch.cuda.manual_seed(5)
+    eager = step()
+    for a, b in zip(first, eager):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
