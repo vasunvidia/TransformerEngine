@@ -18,6 +18,7 @@ from ...constants import TE_DType
 from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload
 from ...dynamo import TensorOrQuantized, TensorSpec
 from ...export import is_in_onnx_export_mode
+from ...fused_add_rmsnorm import take_precomputed_rmsnorm
 from ...tensor import Quantizer
 from ...utils import (
     canonicalize_device,
@@ -245,16 +246,12 @@ class RMSNorm(BasicOperation):
         x_kernel = (
             x if len(weight_dims) == 1 else x.view((*x.shape[: -len(weight_dims)], inner_dim))
         )
-        y, _, rstdevs = rmsnorm_fwd(
-            x_kernel,
-            w,
-            args.eps,
-            None,
-            args.output_quantizer,
-            TE_DType[args.dtype],
-            args.sm_margin,
-            args.zero_centered_gamma,
-        )
+        fwd_args = (x_kernel, w, args.eps, None, args.output_quantizer, TE_DType[args.dtype])
+        # Result precomputed by a fused residual add on this input (see fused_add_rmsnorm.py)
+        out = take_precomputed_rmsnorm(*fwd_args, args.zero_centered_gamma)
+        if out is None:
+            out = rmsnorm_fwd(*fwd_args, args.sm_margin, args.zero_centered_gamma)
+        y, _, rstdevs = out
         out = y if len(weight_dims) == 1 else y.view(args.input_.size())
         if not args.requires_grad:
             return out, [()], ()
