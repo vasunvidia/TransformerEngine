@@ -1294,15 +1294,20 @@ def get_nvfp4_gemm_swiglu_rht_amax_function(fn_name: str, ffn: int) -> bool:
         if tvm_ffi.get_global_func(fn_name, allow_missing=True) is not None:
             return True
         major, minor = device_compute_capability()
-        if (major, minor) != (10, 7):
+        if (major, minor) in ((10, 0), (10, 3)):
+            from . import nvfp4_gemm_swiglu_rht_amax_sm100 as impl
+        elif (major, minor) == (10, 7):
+            impl = None
+        else:
             logger.warning(
-                "CuTeDSL NVFP4 GEMM + SwiGLU + RHT amax is written for SM 10.7, found %d.%d;"
-                " using the unfused path.",
+                "CuTeDSL NVFP4 GEMM + SwiGLU + RHT amax is written for SM 10.0, 10.3 and 10.7,"
+                " found %d.%d; using the unfused path.",
                 major,
                 minor,
             )
             return False
-        half_n = KERNEL_CONFIG["mma_tiler"][1] // 2
+        config = KERNEL_CONFIG if impl is None else impl.KERNEL_CONFIG
+        half_n = config["mma_tiler"][1] // 2
         if ffn <= 0 or ffn % half_n != 0:
             logger.warning(
                 "CuTeDSL NVFP4 GEMM + SwiGLU + RHT amax needs N / 2 to be a multiple of %d"
@@ -1311,7 +1316,10 @@ def get_nvfp4_gemm_swiglu_rht_amax_function(fn_name: str, ffn: int) -> bool:
                 ffn,
             )
             return False
-        compiled = compile_nvfp4_gemm_swiglu_rht_amax(ffn)
+        compile_fn = (
+            compile_nvfp4_gemm_swiglu_rht_amax if impl is None else impl.compile_nvfp4_gemm_swiglu_rht_amax
+        )
+        compiled = compile_fn(ffn)
         native = getattr(compiled, "__tvm_ffi_object__", lambda: None)()
         tvm_ffi.register_global_func(
             fn_name, native if native is not None else compiled, override=True
