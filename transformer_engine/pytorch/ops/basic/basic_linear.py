@@ -33,9 +33,9 @@ from ...utils import (
     canonicalize_dtype,
     clear_tensor_data,
     devices_match,
+    get_device_compute_capability,
     get_main_grad_scale,
     mark_main_grad_scaled,
-    get_device_compute_capability,
 )
 from ..op import BasicOperation
 from .._common import (

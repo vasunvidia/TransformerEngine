@@ -322,6 +322,10 @@ class NVFP4Quantizer(Quantizer):
 
     def quantize_impl(self, tensor: torch.Tensor) -> QuantizedTensor:
         """Quantize tensor implementation"""
+        if _NVFP4_TENSOR_PRODUCERS and not self.with_amax_reduction:
+            out = _produce_nvfp4_tensor(self, tensor, None, None)
+            if out is not None:
+                return out
         # Amaxes that the producer of the tensor computed (see precomputed_rht_amax)
         amax = take_rht_amax(tensor, self)
         if amax is not None:
@@ -329,10 +333,6 @@ class NVFP4Quantizer(Quantizer):
         amax = take_amax(tensor, self)
         if amax is not None:
             return tex.nvfp4_quantize_with_amax(tensor, self, amax, amax)
-        if _NVFP4_TENSOR_PRODUCERS and not self.with_amax_reduction:
-            out = _produce_nvfp4_tensor(self, tensor, None, None)
-            if out is not None:
-                return out
         return tex.quantize(tensor, self)
 
     def is_requantization_safe(self) -> bool:
