@@ -33,6 +33,7 @@ from ...ep import _deterministic_requested
 from ...quantization import Recipe, get_fp8_torch_dtype
 from ...tensor import NVFP4Quantizer, NVFP4Tensor, NVFP4TensorStorage, Quantizer
 from ...tensor.grouped_tensor import GroupedTensor
+from ...tensor import nvfp4_group_amax
 from ...tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
 from ...tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 from ...triton.grouped_dbias_dscales import compute_grouped_dbias, compute_grouped_dbias_dscales
@@ -198,7 +199,8 @@ def _group_quantize_for_grouped_mlp(
     """Quantize into grouped storage."""
 
     if not use_dense_single_group:
-        return tex.group_quantize(
+        # Uses NVFP4 amaxes precomputed by the tensor's producer, if any (nvfp4_group_amax).
+        return nvfp4_group_amax.group_quantize(
             tensor,
             quantizer,
             num_groups,
@@ -214,6 +216,29 @@ def _group_quantize_for_grouped_mlp(
         split_sizes,
         tensor_offsets=tensor_offsets,
     )
+
+
+def _zero_rows_beyond_splits(out: torch.Tensor, split_sizes: torch.Tensor) -> None:
+    """Zero the rows of a grouped-MLP output that belong to no group.
+
+    The grouped GEMMs (cuBLASLt and cuDNN) write only rows [0, sum(split_sizes)). A caller may pass
+    more rows than that: a fixed-size, CUDA-graph-safe token buffer whose tail holds the router's
+    dummy rows. Those output rows are never written and keep allocator contents, which can be NaN
+    bit patterns (e.g. FP4 / E4M3 bytes left by an earlier kernel); a consumer that scales them by a
+    zero routing probability then produces NaN (0 x NaN). Zeroing them on the device makes the op's
+    output fully defined. Cost is one small graph-safe kernel whose work is proportional to the
+    unassigned rows; rows that belong to a group are not touched.
+
+    ``NVTE_GROUPED_MLP_ZERO_ROWS_BEYOND_SPLITS=0`` skips it. The kernel writes every unassigned row,
+    so its cost grows with the buffer's slack: with a static dispatch budget of twice the routed
+    rows, half of each output is zeroed per call (~180 MB at 65536 x 2944 BF16, ~30 us on GB300).
+    A caller whose consumers read only rows inside the groups (e.g. a combine that gathers the
+    routed rows through a row-id map) can turn it off; the rows past the last group are then left
+    undefined, as before this kernel was added.
+    """
+    if os.getenv("NVTE_GROUPED_MLP_ZERO_ROWS_BEYOND_SPLITS", "1") == "0":
+        return
+    tex.zero_rows_beyond_splits(out, split_sizes)
 
 
 def _group_quantize_with_amax_for_grouped_mlp(
@@ -2348,6 +2373,10 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             fc2_quant_kernel(**fc2_quant_kwargs)
             fc2_out = fc2_out_buf
 
+        # Rows past the last group are written by no GEMM (see _zero_rows_beyond_splits).
+        if not use_dense_single_group:
+            _zero_rows_beyond_splits(fc2_out, split_sizes)
+
         # Save state for backward pass
         if requires_grad:
             saved_fc1_x = grouped_fc1_x
@@ -3284,6 +3313,10 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc1_dgrad_kernel(**fc1_dgrad_kwargs)
                 grad_input = grad_input_buffer
 
+            # Rows past the last group are written by no GEMM (see _zero_rows_beyond_splits).
+            if not use_dense_single_group:
+                _zero_rows_beyond_splits(grad_input, split_sizes)
+
         # FC1 wgrad GEMM
         fc1_grad_params = _compute_grad_params(
             fc_op=fc1_op,
@@ -4103,6 +4136,8 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
                 current_stream=current_stream,
                 **_bf16_fprop_weight_kwargs(fc2_op, num_groups, device, fc2_weights),
             )
+        # Rows past the last group are written by no GEMM (see _zero_rows_beyond_splits).
+        _zero_rows_beyond_splits(fc2_out, split_sizes)
 
         if requires_grad:
             saved_fc1_x = fc1_x if fc1_weight_requires_grad else None
@@ -4332,6 +4367,8 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
                     current_stream=current_stream,
                     **_bf16_dgrad_weight_kwargs(fc1_op, num_groups, device, fc1_weights),
                 )
+            # Rows past the last group are written by no GEMM (see _zero_rows_beyond_splits).
+            _zero_rows_beyond_splits(grad_input, split_sizes)
 
         # FC1 wgrad.
         fc1_grad_params = _compute_grad_params(

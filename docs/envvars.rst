@@ -193,6 +193,39 @@ General
                  ``NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP``
                  is a deprecated alias, honored when this variable is unset.
 
+.. envvar:: NVTE_GROUPED_MLP_FAST_QUANT_EPILOGUE
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: In the fused grouped MLP with a GLU activation and MXFP8, pass
+                 ``fast_quant_epilogue=True`` to the cuDNN front-end dGLU kernel (FC2 dgrad +
+                 activation backward + MXFP8 quantization of the result), which then uses a
+                 cheaper row/column quantization epilogue. The outputs are bitwise identical to
+                 the default epilogue's. Requires a cuDNN front-end whose dGLU wrapper accepts
+                 ``fast_quant_epilogue``; otherwise the backward raises.
+
+.. envvar:: NVTE_GROUPED_MLP_FAST_GLU_EPILOGUE
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: In the fused grouped MLP with a GLU activation and MXFP8, pass
+                 ``fast_quant_epilogue=True`` to the cuDNN front-end GLU forward kernel (FC1 +
+                 activation + MXFP8 quantization of the result), which then uses a cheaper
+                 row/column quantization epilogue. The outputs are bitwise identical to the default
+                 epilogue's. Requires a cuDNN front-end whose GLU wrapper accepts
+                 ``fast_quant_epilogue``; otherwise the forward raises.
+
+.. envvar:: NVTE_GROUPED_MLP_ZERO_ROWS_BEYOND_SPLITS
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``1``
+   :Description: The fused grouped MLP zeroes the rows of its FC2 output and FC1 grad-input that lie
+                 past ``sum(split_sizes)`` (rows no grouped GEMM writes). Its cost is proportional to
+                 those rows, i.e. to the slack of a fixed-size token buffer. Set to ``0`` to skip it
+                 when every consumer of these tensors reads only rows inside the groups (for example
+                 a combine that gathers the routed rows through a row-id map); the rows past the last
+                 group are then undefined.
+
 Attention Backend Selection
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
