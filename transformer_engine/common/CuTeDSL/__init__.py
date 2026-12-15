@@ -57,6 +57,24 @@ def _register_ep_backends() -> bool:
     return True
 
 
+def get_nvfp4_gemm_swiglu_rht_amax_function(fn_name: str, ffn: int) -> bool:
+    """Compile and register the NVFP4 GEMM + SwiGLU + RHT amax kernel (see its module).
+
+    Imported on first use: the kernel needs CUTLASS DSL's SM 10.7 GEMM, which not every
+    install has, and that must not keep the other backends from registering.
+    """
+    try:
+        from transformer_engine.common.CuTeDSL.gemm import (  # pylint: disable=import-outside-toplevel
+            nvfp4_gemm_swiglu_rht_amax,
+        )
+    except ImportError as e:
+        logger.warning(
+            "CuTeDSL NVFP4 GEMM + SwiGLU + RHT amax is unavailable, using the unfused path: %s", e
+        )
+        return False
+    return nvfp4_gemm_swiglu_rht_amax.get_nvfp4_gemm_swiglu_rht_amax_function(fn_name, ffn)
+
+
 def get_rht_cast_nvfp4_function(
     fn_name: str, stochastic_rounding: bool, swizzled_scales: bool, philox_rounds: int
 ) -> bool:
@@ -87,6 +105,7 @@ def _register_core_backends() -> bool:
             get_mxfp8_dequantization_function,
             get_mxfp8_requantization_function,
             get_nvfp4_quantization_function,
+            get_nvfp4_gemm_swiglu_rht_amax_function,
             get_rht_cast_nvfp4_function,
         ):
             tvm_ffi.register_global_func(entrypoint.__name__, entrypoint, override=True)

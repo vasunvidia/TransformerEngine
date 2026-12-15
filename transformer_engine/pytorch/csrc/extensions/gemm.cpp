@@ -1126,4 +1126,24 @@ py::object te_general_grouped_gemm_for_discrete_out(
 
   return py::reinterpret_borrow<py::object>(D);
 }
+bool nvfp4_gemm_swiglu_rht_amax(py::handle weight, py::handle input, const at::Tensor& rht_matrix,
+                                at::Tensor gate_up, at::Tensor swiglu, at::Tensor amax) {
+  init_extension();
+  at::cuda::CUDAGuard device_guard(gate_up.device());
+  auto none = py::none();
+  TensorWrapper weight_cpp = makeTransformerEngineTensor(weight, none);
+  TensorWrapper input_cpp = makeTransformerEngineTensor(input, none);
+  TensorWrapper rht_cpp = makeTransformerEngineTensor(rht_matrix);
+  TensorWrapper gate_up_cpp = makeTransformerEngineTensor(gate_up);
+  TensorWrapper swiglu_cpp = makeTransformerEngineTensor(swiglu);
+  TensorWrapper amax_cpp = makeTransformerEngineTensor(amax);
+  int ran = 0;
+  NVTE_SCOPED_GIL_RELEASE({
+    ran = nvte_nvfp4_gemm_swiglu_rht_amax(weight_cpp.data(), input_cpp.data(), rht_cpp.data(),
+                                          gate_up_cpp.data(), swiglu_cpp.data(), amax_cpp.data(),
+                                          at::cuda::getCurrentCUDAStream());
+  });
+  return ran != 0;
+}
+
 }  // namespace transformer_engine::pytorch

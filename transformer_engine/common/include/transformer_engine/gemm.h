@@ -204,6 +204,30 @@ static inline void nvte_cublas_gemm_v2(bool transa, bool transb, const float *al
   nvte_cublas_gemm(transa, transb, alpha, A, B, beta, C, D, workspace, config, stream);
 }
 
+/*! \brief NVFP4 GEMM with a SwiGLU and NVFP4 RHT-amax epilogue (FC1 of a SwiGLU MLP).
+ *
+ * This is an experimental interface. It computes, with matrices in row-major order,
+ *  - `gate_up = input * weight^T`, where the rows of `weight` are [gate; up], each N/2 rows,
+ *  - `swiglu = silu(gate_up[:, :N/2]) * gate_up[:, N/2:]`, and
+ *  - `amax = [max |swiglu|, max |RHT(swiglu)|]`, the RHT taken in blocks of 16 along M with
+ *    `rht_matrix` as the post-RHT amax of an NVFP4 quantizer with RHT computes it.
+ * It runs a CuTeDSL kernel and is available only when the CuTeDSL backend is enabled
+ * (NVTE_ENABLE_CUTEDSL_BACKEND, on by default) and the device is SM 10.7. When it returns 0
+ * nothing was written and the caller computes the result with an unfused GEMM and SwiGLU instead.
+ *
+ *  \param[in]  weight     NVFP4 weight [N, K] with rowwise data, GEMM-swizzled scales and amax.
+ *  \param[in]  input      NVFP4 input [..., K] with rowwise data, GEMM-swizzled scales and amax.
+ *  \param[in]  rht_matrix Transposed 16x16 RHT matrix (BF16).
+ *  \param[out] gate_up    GEMM output [..., N] (BF16).
+ *  \param[out] swiglu     SwiGLU output [..., N/2] (BF16).
+ *  \param[out] amax       The two amaxes of swiglu [2] (FP32).
+ *  \param[in]  stream     CUDA stream used for the operation.
+ *  \return 1 if the fused kernel ran, 0 if this configuration is not supported.
+ */
+int nvte_nvfp4_gemm_swiglu_rht_amax(const NVTETensor weight, const NVTETensor input,
+                                    const NVTETensor rht_matrix, NVTETensor gate_up,
+                                    NVTETensor swiglu, NVTETensor amax, cudaStream_t stream);
+
 /*! \brief Compute a strided batched matrix multiplication.
  *
  * This is an experimental low-level interface. Each tensor holds a

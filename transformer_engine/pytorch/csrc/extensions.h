@@ -145,6 +145,9 @@ at::Tensor linear_attention_affine_prefix(const at::Tensor &initial_states,
 
 using MaybeTensor = std::optional<at::Tensor>;
 
+bool nvfp4_gemm_swiglu_rht_amax(py::handle weight, py::handle input, const at::Tensor &rht_matrix,
+                                at::Tensor gate_up, at::Tensor swiglu, at::Tensor amax);
+
 std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool transb, py::object D,
                              py::handle quantizer, std::optional<DType> out_dtype, MaybeTensor bias,
                              DType bias_type, bool gelu, MaybeTensor gelu_in, bool grad,
