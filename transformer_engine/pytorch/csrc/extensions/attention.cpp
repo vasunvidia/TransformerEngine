@@ -61,14 +61,17 @@ std::tuple<at::Tensor, at::Tensor> cu_seqlens_to_actual_seqlens(const at::Tensor
 }
 
 // Keep dropout on the framework's CUDA generator, including graph replay offsets.
-// This helper does not construct or execute an attention graph.
-at::Tensor fused_attn_rng_state(const std::optional<at::Generator> rng_gen,
-                                size_t elts_per_thread) {
+// This helper does not construct or execute an attention graph. Without write_state the
+// generator still advances but the state is not written, for a graph that does not read it.
+at::Tensor fused_attn_rng_state(const std::optional<at::Generator> rng_gen, size_t elts_per_thread,
+                                bool write_state) {
   auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
       rng_gen, at::cuda::detail::getDefaultCUDAGenerator());
   auto state = init_philox_state(gen, elts_per_thread);
   auto result = at::empty({2}, at::TensorOptions().dtype(at::kLong).device(at::kCUDA));
-  philox_unpack(state, result.data_ptr<int64_t>());
+  if (write_state) {
+    philox_unpack(state, result.data_ptr<int64_t>());
+  }
   return result;
 }
 
