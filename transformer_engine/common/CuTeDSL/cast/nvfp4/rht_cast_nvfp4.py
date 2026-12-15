@@ -956,9 +956,9 @@ def get_rht_cast_nvfp4_function(
         if tvm_ffi.get_global_func(fn_name, allow_missing=True) is not None:
             return True
         major, minor = device_compute_capability()
-        if (major, minor) != (10, 7):
+        if (major, minor) not in ((10, 0), (10, 3), (10, 7)):
             logger.warning(
-                "CuTeDSL RHT + NVFP4 cast is written for SM 10.7, found %d.%d;"
+                "CuTeDSL RHT + NVFP4 cast is written for SM 10.0, 10.3 and 10.7, found %d.%d;"
                 " using the CUTLASS kernel.",
                 major,
                 minor,
