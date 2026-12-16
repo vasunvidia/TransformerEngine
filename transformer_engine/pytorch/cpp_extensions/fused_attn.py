@@ -791,6 +791,11 @@ def get_fused_attn_backend(config):
         return FusedAttnBackend.No_Backend, str(exc)
 
 
+def _skip_unused_rng_state() -> bool:
+    """NVTE_FUSED_ATTN_SKIP_UNUSED_RNG_STATE: skip writing an RNG state that no graph reads."""
+    return os.getenv("NVTE_FUSED_ATTN_SKIP_UNUSED_RNG_STATE", "0") == "1"
+
+
 def fused_attn_fwd(
     is_training: bool,
     max_seqlen_q: int,
@@ -824,8 +829,13 @@ def fused_attn_fwd(
     softmax_offset: torch.Tensor = None,
     return_max_logit: bool = False,
     cuda_graph: bool = False,
+    o_amax: Optional[torch.Tensor] = None,
 ) -> Tuple[Union[torch.Tensor, None], ...]:
-    """Execute forward, returning output, backward auxiliaries, and optional max logits."""
+    """Execute forward, returning output, backward auxiliaries, and optional max logits.
+
+    With an FP8 current-scaling ``o_quantizer``, the output stays in ``fake_dtype``; ``o_amax``,
+    an FP32 CUDA tensor of one element, then receives its amax from the attention kernel.
+    """
     if bottom_right_diagonal is None:
         bottom_right_diagonal = attn_mask_type in {
             "causal_bottom_right",
@@ -909,7 +919,15 @@ def fused_attn_fwd(
     if not p["is_training"]:
         p["dropout"] = 0.0
     with torch.cuda.device(p["q"].device):
-        p["rng_state"] = tex.fused_attn_rng_state(p["rng_gen"], p["rng_elts_per_thread"])
+        if o_amax is not None and not (
+            o_amax.dtype == torch.float32 and o_amax.numel() == 1 and o_amax.is_cuda
+        ):
+            raise ValueError("o_amax must be an FP32 CUDA tensor of one element")
+        # The graph reads the RNG state only with dropout; the generator advances either way
+        write_rng_state = p["dropout"] > 0 or not _skip_unused_rng_state()
+        p["rng_state"] = tex.fused_attn_rng_state(
+            p["rng_gen"], p["rng_elts_per_thread"], write_rng_state
+        )
         attn = _AttentionGraph(p)
         _prepare_inputs(attn)
         out_shape = list(_output_shape(attn, "q", p["o_format"]))
@@ -941,7 +959,7 @@ def fused_attn_fwd(
                 scale_o, amax_o = p["o_quantizer"].scale, p["o_quantizer"].amax
             else:
                 scale_o = torch.ones(1, dtype=torch.float32, device=attn.device)
-                amax_o = torch.empty_like(scale_o)
+                amax_o = torch.empty_like(scale_o) if o_amax is None else o_amax
             attn.scalar("scale_o", scale_o)
             attn.scalar("amax_o", amax_o, output=True)
         attn.execute()
