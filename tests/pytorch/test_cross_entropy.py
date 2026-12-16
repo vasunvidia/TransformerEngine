@@ -21,6 +21,10 @@ from transformer_engine.pytorch import (
     lm_head_cross_entropy,
     parallel_cross_entropy,
 )
+from transformer_engine.pytorch.triton.lm_head_fp8_backward import (
+    cross_entropy_fp8_grad,
+    lm_head_fp8_backward,
+)
 from transformer_engine.pytorch.module.base import _quantized_grad_output_matches
 from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from transformer_engine.pytorch.tensor.float8_tensor import Float8CurrentScalingQuantizer
