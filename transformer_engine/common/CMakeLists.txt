@@ -298,6 +298,7 @@ list(APPEND transformer_engine_cuda_sources
      gemm/cublaslt_batched_gemm.cu
      gemm/cublaslt_gemm.cu
      gemm/cublaslt_grouped_gemm.cu
+     gemm/nvfp4_gemm_swiglu_rht_amax.cu
      normalization/layernorm/ln_bwd_semi_cuda_kernel.cu
      normalization/layernorm/ln_fwd_cuda_kernel.cu
      normalization/rmsnorm/rmsnorm_bwd_semi_cuda_kernel.cu
@@ -804,6 +805,12 @@ if (NVTE_BUILD_ACTIVATION_WITH_FAST_MATH)
                                           activation/swiglu_grouped.cu
                                           activation/swiglu_grouped_bwd.cu
                                           activation/swiglu_grouped_dbias.cu)
+  # Its SwiGLU backward mirrors the fast-math activation kernels and is used only with them
+  set_property(
+    SOURCE hadamard_transform/dswiglu_hadamard_transform_amax.cu
+    APPEND
+    PROPERTY
+    COMPILE_DEFINITIONS NVTE_ACTIVATION_WITH_FAST_MATH)
 endif()
 
 foreach(cuda_source IN LISTS nvte_sources_with_fast_math)
