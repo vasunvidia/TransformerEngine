@@ -453,6 +453,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Whether rmsnorm_bwd_fused supports these tensors", py::arg("dz"), py::arg("dz2"),
         py::arg("x"), py::arg("add"), py::arg("rsigma"), py::arg("gamma"),
         py::arg("zero_centered_gamma"));
+  m.def("rmsnorm_fwd_add_rht_amax", &transformer_engine::pytorch::rmsnorm_fwd_add_rht_amax,
+        "Fused residual add + RMSNorm + NVFP4 random Hadamard transform amaxes", py::arg("x"),
+        py::arg("residual"), py::arg("weight"), py::arg("eps"), py::arg("random_sign_mask_t"),
+        py::arg("sm_margin"));
   m.def("multi_tensor_quantize", &transformer_engine::pytorch::multi_tensor_quantize,
         "Multi-tensor quantize", py::arg("tensor_list"), py::arg("quantizer_list"));
   m.def("split_quantize", &transformer_engine::pytorch::split_quantize,
