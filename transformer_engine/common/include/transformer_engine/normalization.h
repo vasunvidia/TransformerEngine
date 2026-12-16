@@ -132,6 +132,11 @@ void nvte_rmsnorm_fwd(const NVTETensor x, const NVTETensor gamma, const float ep
  * Calling this function with workspace set to an empty tensor will not perform the operation,
  * but instead set the shape and type of the workspace tensor to the required values.
  *
+ * With NVTE_RMSNORM_BWD_SINGLE_SWEEP=1 (or nvte_enable_rmsnorm_bwd_single_sweep), supported
+ * configurations (see nvte_rmsnorm_bwd_uses_single_sweep) run a single kernel that computes
+ * dx and dgamma in one pass over dz and x, ignoring multiprocessorCount; its results agree
+ * with the default backward to within BF16 rounding and are deterministic.
+ *
  *  \param[in]     dz                  Incoming gradient tensor of shape [..., H].
  *  \param[in]     x                   Forward input tensor of shape [..., H].
  *  \param[in]     rsigma              Reciprocal of the root mean square of the input
@@ -153,6 +158,12 @@ void nvte_rmsnorm_bwd(const NVTETensor dz, const NVTETensor x, const NVTETensor 
  *
  * Calling this function with workspace set to an empty tensor will not perform the operation,
  * but instead set the shape and type of the workspace tensor to the required values.
+ *
+ * With NVTE_RMSNORM_BWD_SINGLE_SWEEP=1 (or nvte_enable_rmsnorm_bwd_single_sweep), supported
+ * configurations (those of nvte_rmsnorm_bwd plus a BF16, 16-byte aligned `add` shaped like x)
+ * run the single-sweep kernel, which adds `add` to the BF16-rounded dx (one fp32 sum, rounded
+ * once): bitwise the single-sweep nvte_rmsnorm_bwd followed by a separate BF16 addition. The
+ * regular kernels add in fp32 before rounding dx.
  *
  *  \param[in]     dz                  Incoming gradient tensor of shape [..., H].
  *  \param[in]     x                   Forward input tensor of shape [..., H].
@@ -183,6 +194,73 @@ void nvte_enable_cudnn_norm_fwd(bool enable);
  *  \param[in]  enable  Whether to enable cuDNN backend.
  */
 void nvte_enable_cudnn_norm_bwd(bool enable);
+
+/*! \brief Force the opt-in single-sweep RMSNorm backward on or off.
+ *
+ *  By default the single-sweep kernel is used when the environment variable
+ *  NVTE_RMSNORM_BWD_SINGLE_SWEEP is set to 1 (read at every call). This call overrides the
+ *  environment variable for the rest of the process. Either way, configurations the kernel
+ *  does not support use the regular backward (see nvte_rmsnorm_bwd).
+ *
+ *  \param[in]  enable  Whether to use the single-sweep RMSNorm backward.
+ */
+void nvte_enable_rmsnorm_bwd_single_sweep(bool enable);
+
+/*! \brief Whether nvte_rmsnorm_bwd would use the single-sweep kernel for these tensors.
+ *
+ *  True when the single-sweep backward is enabled (see nvte_enable_rmsnorm_bwd_single_sweep)
+ *  and supports the configuration: BF16 dz, x, gamma, dx and dgamma, FP32 rsigma, a number of
+ *  rows divisible by 32, a hidden size divisible by 32 and at most 3072, 16-byte aligned dz, x,
+ *  dx and gamma, and a device of compute capability 9.0 or newer.
+ */
+bool nvte_rmsnorm_bwd_uses_single_sweep(const NVTETensor dz, const NVTETensor x,
+                                        const NVTETensor rsigma, const NVTETensor gamma,
+                                        const NVTETensor dx, const NVTETensor dgamma,
+                                        const bool zero_centered_gamma);
+
+/*! \brief Fused single-sweep RMSNorm backward for a pre-norm residual block.
+ *
+ *  Always runs the single-sweep kernel (regardless of NVTE_RMSNORM_BWD_SINGLE_SWEEP); check
+ *  nvte_rmsnorm_bwd_fused_supported first. Three optional fusions:
+ *   - `dz2`: a second incoming gradient of the normalized output (e.g. when it feeds a MoE
+ *     router and the experts). dz = dz + dz2 is formed in fp32 and rounded to BF16 once, as a
+ *     separate BF16 addition would.
+ *   - `add`: a residual gradient added to the BF16-rounded dx (as nvte_rmsnorm_bwd_add with the
+ *     single-sweep kernel).
+ *   - `dx_quantized`: an MXFP8 tensor (row-wise and column-wise data, E4M3 or E5M2, compact or
+ *     GEMM-swizzled scales, rows divisible by 128, compute capability 10.0+) that receives the
+ *     final dx quantized exactly as the MXFP8 quantizer would quantize dx.
+ *  Results are bitwise those of the single-sweep nvte_rmsnorm_bwd(_add) applied to the BF16
+ *  sum dz + dz2, followed by MXFP8 quantization of dx.
+ *
+ *  Calling this function with workspace set to an empty tensor will not perform the operation,
+ *  but instead set the shape and type of the workspace tensor to the required values.
+ *
+ *  \param[in]     dz                  Incoming gradient tensor of shape [..., H].
+ *  \param[in]     dz2                 Second incoming gradient [..., H], or NULL.
+ *  \param[in]     x                   Forward input tensor of shape [..., H].
+ *  \param[in]     add                 Residual gradient added to dx [..., H], or NULL.
+ *  \param[in]     rsigma              Reciprocal RMS of the input. Shape: [N].
+ *  \param[in]     gamma               Gamma tensor of shape [H].
+ *  \param[out]    dx                  Output gradient of shape [..., H].
+ *  \param[out]    dgamma              Gradient for gamma tensor of shape [H].
+ *  \param[out]    dx_quantized        MXFP8 copy of dx, or NULL.
+ *  \param[out]    workspace           Workspace tensor.
+ *  \param[in]     zero_centered_gamma Multiply normalized values by @f$ \gamma+1 @f$.
+ *  \param[in]     stream              CUDA stream used for the operation.
+ */
+void nvte_rmsnorm_bwd_fused(const NVTETensor dz, const NVTETensor dz2, const NVTETensor x,
+                            const NVTETensor add, const NVTETensor rsigma, const NVTETensor gamma,
+                            NVTETensor dx, NVTETensor dgamma, NVTETensor dx_quantized,
+                            NVTETensor workspace, const bool zero_centered_gamma,
+                            cudaStream_t stream);
+
+/*! \brief Whether nvte_rmsnorm_bwd_fused supports these tensors (NULL for absent optional ones). */
+bool nvte_rmsnorm_bwd_fused_supported(const NVTETensor dz, const NVTETensor dz2, const NVTETensor x,
+                                      const NVTETensor add, const NVTETensor rsigma,
+                                      const NVTETensor gamma, const NVTETensor dx,
+                                      const NVTETensor dgamma, const NVTETensor dx_quantized,
+                                      const bool zero_centered_gamma);
 
 /*! \brief Control whether norm computes `gamma += 1.0` for zero-centered gamma
  *  in weight dtype. If set to false, it will compute in compute dtype.

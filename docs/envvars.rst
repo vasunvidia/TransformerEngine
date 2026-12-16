@@ -496,6 +496,43 @@ LayerNorm/RMSNorm SM Margins
    :Default: ``0``
    :Description: Number of SMs to reserve during inference LayerNorm/RMSNorm operations.
 
+.. envvar:: NVTE_RMSNORM_BWD_SINGLE_SWEEP
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Compute the RMSNorm backward (``dx`` and ``dgamma``) with a single kernel that
+                 reads the incoming gradient and the input once and finishes the ``dgamma``
+                 column reduction in the same kernel, instead of the backward and finalize kernels
+                 of the Transformer Engine or cuDNN backend. Applies to every caller of
+                 ``nvte_rmsnorm_bwd`` (in PyTorch: ``RMSNorm``, ``LayerNormLinear``,
+                 ``LayerNormMLP`` and the ``te.ops.RMSNorm`` operation) and takes precedence over
+                 :envvar:`NVTE_NORM_BWD_USE_CUDNN`. Supported: BF16 input, gradient and weight,
+                 FP32 ``rsigma``, a number of rows (tokens) divisible by 32, a hidden size divisible
+                 by 32 and at most 3072, 16-byte aligned tensors, and compute capability 9.0 or
+                 newer. Other configurations use the regular backward; the reason is printed once.
+                 ``rmsnorm_bwd_add`` (``te.ops`` ``MakeExtraOutput`` + ``RMSNorm``,
+                 ``LayerNormLinear(return_layernorm_input=True)``) is covered too: the kernel adds
+                 the residual gradient to the BF16-rounded ``dx`` (one fp32 sum, rounded once),
+                 bitwise the result of the single-sweep backward followed by a separate addition.
+                 The kernel does not apply :envvar:`NVTE_BWD_LAYERNORM_SM_MARGIN` (it launches
+                 short CTAs, rows / 8 of them).
+                 Results agree with the regular backward to within BF16 rounding (the arithmetic
+                 order differs, so they are not bitwise identical) and are deterministic; the
+                 kernel can be captured in CUDA graphs. The variable is read at every call.
+
+.. envvar:: NVTE_RMSNORM_BWD_DYN
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: With :envvar:`NVTE_RMSNORM_BWD_SINGLE_SWEEP` (and for ``nvte_rmsnorm_bwd_fused``),
+                 run the single-sweep RMSNorm backward as a persistent kernel (one CTA per SM) that
+                 streams 8-row units through a TMA-filled shared-memory ring and takes them from an
+                 atomic counter, so a CTA whose SM is held by another resident kernel (e.g. an NCCL
+                 reduce-scatter) costs only a unit of tail imbalance. Results are bitwise those of
+                 the single-sweep kernel without this variable. Not used for the MXFP8 copy of
+                 ``dx`` or when ``rsigma`` is not 16-byte aligned (the single-sweep kernel runs).
+                 Needs a larger workspace (one fp32 partial row per 8 rows). Read at every call.
+
 GEMM Configuration
 ^^^^^^^^^^^^^^^^^^
 
