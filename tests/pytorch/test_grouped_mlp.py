@@ -3593,6 +3593,225 @@ class TestGroupedMLPFusedOp:
         torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
         torch.testing.assert_close(dgrad_buf, dx_ref, rtol=0, atol=0)
 
+    @pytest.mark.parametrize(
+        "quantization,group_size,hidden_size",
+        (
+            ("mxfp8", 4, 256),
+            ("nvfp4_rht", 4, 256),
+            ("mxfp8", 32, 2880),  # gpt-oss expert shapes
+            ("nvfp4_rht", 32, 2944),  # gpt-oss, expert width padded to a multiple of 128
+        ),
+    )
+    def test_grouped_mlp_rows_beyond_splits(
+        self,
+        quantization: str,
+        group_size: int,
+        hidden_size: int,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device = "cuda",
+        split_alignment: int = 256,
+        tail_rows: int = 3 * 256,
+    ) -> None:
+        """Token buffers longer than sum(split_sizes) (fixed-size, graph-safe MoE buffers): the rows
+        past the last group belong to no GEMM. The output and grad-input rows there must be zero, not
+        stale memory, and the other rows must not depend on what the buffers held. The buffers are
+        pre-filled with NaN to stand in for allocator contents."""
+        if quantization == "mxfp8" and not mxfp8_available:
+            pytest.skip(reason_for_no_mxfp8)
+        if quantization in nvfp4_variant_names and not nvfp4_available:
+            pytest.skip(reason_for_no_nvfp4)
+        if not te.ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
+            pytest.skip("Fused grouped MLP is not supported on this system")
+
+        # Empty groups too, as routed batches have.
+        split_sizes = torch.tensor(
+            [split_alignment * (i % 4) for i in range(group_size)], dtype=torch.int64, device=device
+        )
+        active = int(split_sizes.sum())
+        num_tokens = active + tail_rows
+        recipe = make_recipe(quantization)
+        torch.manual_seed(1234)
+        x_base = torch.empty((num_tokens, hidden_size), device=device, dtype=dtype).uniform_(-1, 1)
+        x_base[active:] = 0  # the router's dummy rows
+        probs_base = torch.rand((num_tokens,), device=device, dtype=dtype)
+        probs_base[active:] = 0
+        dy_base = torch.empty((num_tokens, hidden_size), device=device, dtype=dtype).uniform_(-1, 1)
+        linear_kwargs = dict(
+            bias=False, device=device, dtype=dtype, split_alignment=split_alignment
+        )
+        module = te.ops.Sequential(
+            te.ops.GroupedLinear(group_size, hidden_size, 2 * hidden_size, **linear_kwargs),
+            te.ops.ScaledSwiGLU(glu_interleave_size=32),
+            te.ops.GroupedLinear(group_size, hidden_size, hidden_size, **linear_kwargs),
+        )
+        with torch.no_grad():
+            for fc in (module[0], module[2]):
+                for i in range(group_size):
+                    getattr(fc, f"weight{i}").normal_(std=0.02)
+
+        def run(fill):
+            x = x_base.detach().clone().requires_grad_(True)
+            out_buf = torch.full((num_tokens, hidden_size), fill, dtype=dtype, device=device)
+            dgrad_buf = torch.full((num_tokens, hidden_size), fill, dtype=dtype, device=device)
+            op_kwargs = {
+                module[0]: {GRAD_INPUT_BUFFER_KEY: dgrad_buf},
+                module[2]: {OUTPUT_BUFFER_KEY: out_buf},
+            }
+            torch.manual_seed(7)  # stochastic rounding of NVFP4 gradients
+            with te.autocast(enabled=True, recipe=recipe):
+                y = module(x, split_sizes, probs_base, split_sizes, op_kwargs=op_kwargs)
+            y.backward(dy_base)
+            assert y.data_ptr() == out_buf.data_ptr()
+            return y.detach(), dgrad_buf
+
+        y_ref, dx_ref = run(0.0)
+        assert isinstance(
+            module._module_groups[0]._forward_ops[0][0], te.ops.fused.GroupedMLP_CuTeGEMMGLU
+        )
+        y, dx = run(float("nan"))
+        for name, value, ref in (("y", y, y_ref), ("dx", dx, dx_ref)):
+            tail = value[active:]
+            assert torch.equal(tail, torch.zeros_like(tail)), (
+                f"{name}: {int((tail != 0).sum())} of {tail.numel()} values in the rows past"
+                f" sum(split_sizes) are not zero ({int(tail.isnan().sum())} NaN)"
+            )
+            assert torch.isfinite(value).all(), f"{name} is not finite"
+            assert torch.equal(
+                value.view(torch.int16), ref.view(torch.int16)
+            ), f"{name} depends on the prior contents of the buffer"
+
+    @pytest.mark.parametrize(
+        "quantization,group_size,hidden_size",
+        (
+            ("mxfp8", 4, 256),
+            ("nvfp4_rht", 4, 256),
+            ("nvfp4_rht", 32, 2944),  # gpt-oss, expert width padded to a multiple of 128
+        ),
+    )
+    @pytest.mark.parametrize("splits", ("empty_groups", "one_group", "no_rows"))
+    def test_grouped_mlp_rows_beyond_splits_skip_zero(
+        self,
+        monkeypatch,
+        quantization: str,
+        group_size: int,
+        hidden_size: int,
+        splits: str,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device = "cuda",
+        split_alignment: int = 256,
+        tail_rows: int = 3 * 256,
+    ) -> None:
+        """NVTE_GROUPED_MLP_ZERO_ROWS_BEYOND_SPLITS=0: the rows past sum(split_sizes) are not zeroed
+        (they keep the buffer's prior contents, here NaN), and every row inside the groups, the
+        weight gradients and the activation gradients are bitwise equal to the default (zeroing)
+        run. Split patterns: empty groups, every token in one group, no token in any group.
+
+        The probability gradient is compared bitwise only with deterministic dprob requested:
+        cuDNN's dGLU accumulates each token's dprob over the N tiles of the FC2 dgrad with fp32
+        atomics in a dynamically scheduled order, so whenever the expert width spans more than one
+        N tile (2944 here, not 256) dprob differs in the last fp32 bits from run to run, with the
+        switch fixed. After the cast to BF16 that flips about one value in 12288 by one ulp in
+        roughly half of the runs (zero-fill on vs on as often as on vs off), which made an exact
+        comparison flaky. NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 makes TE request the front end's
+        deterministic dprob (one slot per N tile, reduced in a fixed order); every other tensor
+        compared here is deterministic either way."""
+        if quantization == "mxfp8" and not mxfp8_available:
+            pytest.skip(reason_for_no_mxfp8)
+        if quantization in nvfp4_variant_names and not nvfp4_available:
+            pytest.skip(reason_for_no_nvfp4)
+        if not te.ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
+            pytest.skip("Fused grouped MLP is not supported on this system")
+        deterministic_dprob = (
+            te.ops.fused.GroupedMLP_CuTeGEMMGLU.grouped_gemm_dactivation_is_deterministic()
+        )
+        if deterministic_dprob:
+            monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
+
+        if splits == "empty_groups":
+            sizes = [split_alignment * (i % 4) for i in range(group_size)]
+        elif splits == "one_group":
+            sizes = [0] * group_size
+            sizes[group_size // 2] = 4 * split_alignment
+        else:
+            sizes = [0] * group_size
+        split_sizes = torch.tensor(sizes, dtype=torch.int64, device=device)
+        active = int(split_sizes.sum())
+        num_tokens = active + tail_rows
+        recipe = make_recipe(quantization)
+        torch.manual_seed(1234)
+        x_base = torch.empty((num_tokens, hidden_size), device=device, dtype=dtype).uniform_(-1, 1)
+        x_base[active:] = 0  # the router's dummy rows
+        probs_base = torch.rand((num_tokens,), device=device, dtype=dtype)
+        probs_base[active:] = 0
+        dy_base = torch.empty((num_tokens, hidden_size), device=device, dtype=dtype).uniform_(-1, 1)
+        dy_base[active:] = 0  # a combine backward writes zeros there
+        linear_kwargs = dict(
+            bias=False, device=device, dtype=dtype, split_alignment=split_alignment
+        )
+        module = te.ops.Sequential(
+            te.ops.GroupedLinear(group_size, hidden_size, 2 * hidden_size, **linear_kwargs),
+            te.ops.ScaledSwiGLU(glu_interleave_size=32),
+            te.ops.GroupedLinear(group_size, hidden_size, hidden_size, **linear_kwargs),
+        )
+        with torch.no_grad():
+            for fc in (module[0], module[2]):
+                for i in range(group_size):
+                    getattr(fc, f"weight{i}").normal_(std=0.02)
+
+        def run(zero):
+            monkeypatch.setenv("NVTE_GROUPED_MLP_ZERO_ROWS_BEYOND_SPLITS", "1" if zero else "0")
+            x = x_base.detach().clone().requires_grad_(True)
+            probs = probs_base.detach().clone().requires_grad_(True)
+            out_buf = torch.full(
+                (num_tokens, hidden_size), float("nan"), dtype=dtype, device=device
+            )
+            dgrad_buf = torch.full_like(out_buf, float("nan"))
+            op_kwargs = {
+                module[0]: {GRAD_INPUT_BUFFER_KEY: dgrad_buf},
+                module[2]: {OUTPUT_BUFFER_KEY: out_buf},
+            }
+            for fc in (module[0], module[2]):
+                for i in range(group_size):
+                    getattr(fc, f"weight{i}").grad = None
+            torch.manual_seed(7)  # stochastic rounding of NVFP4 gradients
+            with te.autocast(enabled=True, recipe=recipe):
+                y = module(x, split_sizes, probs, split_sizes, op_kwargs=op_kwargs)
+            y.backward(dy_base)
+            torch.cuda.synchronize()
+            wgrads = [
+                getattr(fc, f"weight{i}").grad.clone()
+                for fc in (module[0], module[2])
+                for i in range(group_size)
+            ]
+            return y.detach(), dgrad_buf, probs.grad, wgrads
+
+        y_ref, dx_ref, dp_ref, wg_ref = run(True)
+        assert isinstance(
+            module._module_groups[0]._forward_ops[0][0], te.ops.fused.GroupedMLP_CuTeGEMMGLU
+        )
+        y, dx, dp, wg = run(False)
+        for name, value, ref in (("y", y, y_ref), ("dx", dx, dx_ref)):
+            assert torch.equal(ref[active:], torch.zeros_like(ref[active:])), name
+            assert torch.isnan(value[active:]).all(), f"{name}: tail rows were written"
+            assert torch.equal(
+                value[:active].view(torch.int16), ref[:active].view(torch.int16)
+            ), f"{name}: rows inside the groups differ"
+            assert torch.isfinite(value[:active]).all(), f"{name} is not finite"
+        # Gradients of every weight and of the probabilities (rows inside the groups).
+        for i, (a, b) in enumerate(zip(wg, wg_ref)):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16)), f"wgrad {i}"
+            assert torch.isfinite(a).all(), f"wgrad {i}"
+        assert torch.isfinite(dp[:active]).all()
+        if deterministic_dprob:
+            assert torch.equal(
+                dp[:active].view(torch.int16), dp_ref[:active].view(torch.int16)
+            ), "probs.grad: rows inside the groups differ"
+        else:
+            # Atomic dprob: the run-to-run spread is one BF16 ulp (2^-7 relative at most).
+            torch.testing.assert_close(dp[:active], dp_ref[:active], rtol=2**-7, atol=0)
+
     @pytest.mark.parametrize("single_grouped_weight", (False, True))
     @pytest.mark.parametrize("delay_wgrad_compute", (False, True))
     @pytest.mark.parametrize("zero_out_wgrad", (False, True))
@@ -5883,6 +6102,42 @@ class TestGroupedMLPBf16FusedOp:
             assert len(fused) == 1 and isinstance(fused[0], fused_cls)
         else:
             self._assert_declined(fused, ops, fused_cls)
+
+    def test_rows_beyond_splits_are_zeroed(self) -> None:
+        """Rows past sum(split_sizes) belong to no group; output and grad-input rows there are zero
+        even when the caller's buffers held NaN, and the other rows do not depend on them."""
+        self._skip_unless_bf16_fusion()
+        torch.manual_seed(0)
+        num_groups, tail_rows = 4, 256
+        ops = _bf16_mlp_ops(num_groups=num_groups)
+        split_sizes, x0, probs0 = _bf16_mlp_inputs(ops, num_groups)
+        active = x0.shape[0]
+        x0 = torch.cat([x0, torch.zeros(tail_rows, x0.shape[1], dtype=x0.dtype, device="cuda")])
+        probs0 = torch.cat([probs0, torch.zeros(tail_rows, dtype=probs0.dtype, device="cuda")])
+        dy = torch.randn(x0.shape[0], ops[2].out_features, dtype=torch.bfloat16, device="cuda")
+        model = te.ops.Sequential(*ops)
+
+        def run(fill):
+            x = x0.clone().requires_grad_(True)
+            out_buf = torch.full(
+                (x0.shape[0], ops[2].out_features), fill, dtype=x0.dtype, device="cuda"
+            )
+            dgrad_buf = torch.full_like(x0, fill)
+            op_kwargs = {
+                ops[0]: {GRAD_INPUT_BUFFER_KEY: dgrad_buf},
+                ops[2]: {OUTPUT_BUFFER_KEY: out_buf},
+            }
+            y = model(x, split_sizes, probs0, split_sizes, op_kwargs=op_kwargs)
+            y.backward(dy)
+            return y.detach(), dgrad_buf
+
+        y_ref, dx_ref = run(0.0)
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        assert isinstance(model._module_groups[0]._forward_ops[0][0], fused_cls)
+        y, dx = run(float("nan"))
+        for name, value, ref in (("y", y, y_ref), ("dx", dx, dx_ref)):
+            assert torch.equal(value[active:], torch.zeros_like(value[active:])), name
+            assert torch.equal(value.view(torch.int16), ref.view(torch.int16)), name
 
     def test_scale_bias_separate_scales(self) -> None:
         """FC2 scale_bias with scales distinct from the activation's probs.
