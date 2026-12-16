@@ -40,6 +40,7 @@
 #include "cutlass/util/GPU_Clock.hpp"
 #include "cutlass/util/command_line.h"
 #include "cutlass/util/print_error.hpp"
+#include "rht_cast_nvfp4_cutedsl.cuh"
 
 // clang-format off
 
@@ -1295,6 +1296,11 @@ void hadamard_transform_cast_fusion(const Tensor &input_, Tensor &output_,
     NVTE_CHECK(rng_state_tensor.data.shape == Shape{2},
                "Shape of the RNG state should be [2], but got ", rng_state_tensor.data.shape);
     rng_state = reinterpret_cast<const size_t *>(rng_state_tensor.data.dptr);
+  }
+
+  if (cutedsl_backend::rht_cast_nvfp4_cutedsl(input_, output_, hadamard_matrix_, quant_config,
+                                              rng_state, stream)) {
+    return;
   }
 
   // Template arguments
